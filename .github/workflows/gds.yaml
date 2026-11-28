@@ -13,10 +13,22 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Build GDS
-        uses: TinyTapeout/tt-gds-action@ttsky26e
+      - name: Read top module name
+        id: top_module
+        run: echo "TOP_MODULE=$(yq '.project.top_module' info.yaml)" >> "$GITHUB_OUTPUT"
+
+      # Publish the locally hardened views in local_build/ instead of running
+      # LibreLane on the runner: on a tile this full the local flow (LibreLane
+      # 3.0.2) routes in seconds and the runner's (3.0.14) takes most of an
+      # hour.  `make -C harden promote RUN=runs/<tag>` refreshes local_build/.
+      - name: Create and publish the GDS artifact
+        uses: TinyTapeout/tt-gds-action/custom_gds@ttsky26e
         with:
           pdk: sky130A
+          top_module: ${{ steps.top_module.outputs.TOP_MODULE }}
+          gds_path: local_build/gds/${{ steps.top_module.outputs.TOP_MODULE }}.gds
+          lef_path: local_build/lef/${{ steps.top_module.outputs.TOP_MODULE }}.lef
+          verilog_path: local_build/pnl/${{ steps.top_module.outputs.TOP_MODULE }}.pnl.v
 
   precheck:
     needs: gds
@@ -34,8 +46,63 @@ jobs:
         with:
           submodules: recursive
 
-      - name: GL test
-        uses: TinyTapeout/tt-gds-action/gl_test@ttsky26e
+      # The steps of TinyTapeout/tt-gds-action/gl_test@ttsky26e written out.
+      # That action reads the PDK version from tt_submission/pdk.json, which
+      # the custom_gds action does not write, so the version is given here:
+      # the one local_build/ was hardened with.
+      - name: Download GDS artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: tt_submission
+
+      - name: Install the sky130A PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: sky130A
+          pdk_version: 8afc8346a57fe1ab7934ba5a6056ea8b43078e71
+          pdk_root: /home/runner/pdk
+
+      - name: Setup python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install Python packages
+        run: pip install -r test/requirements.txt
+
+      - name: Install iverilog
+        run: |
+          wget https://github.com/TinyTapeout/iverilog/releases/download/v13.0/iverilog_13.0-1_amd64.deb
+          sudo apt-get update -y
+          sudo apt-get install -y ./iverilog_13.0-1_amd64.deb
+
+      - name: Run tests
+        env:
+          PDK: sky130A
+          PDK_ROOT: /home/runner/pdk
+        run: |
+          cp tt_submission/*.v test/gate_level_netlist.v
+          cd test
+          rm -f tb.vcd tb.fst results.xml
+          make clean
+          GATES=yes make
+          # make succeeds even if tests fail, so check results.xml
+          python -m cocotb_tools.check_results results.xml
+
+      - name: Upload Waveform and Test Results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gatelevel_test_results
+          path: |
+            test/tb.fst
+            test/results.xml
+
+      - name: Test Summary
+        if: always()
+        uses: test-summary/action@v2.6
+        with:
+          paths: test/results.xml
 
   viewer:
     needs: gds

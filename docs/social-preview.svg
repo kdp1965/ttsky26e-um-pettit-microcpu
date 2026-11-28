@@ -33,14 +33,14 @@
 <text x="618" y="288" class="t b" font-size="124" fill="url(#title)" filter="url(#tglow)" opacity=".55"><tspan>Micro</tspan><tspan>CPU</tspan></text>
 <text x="618" y="288" class="t b" font-size="124"><tspan fill="#f4f8ff">Micro</tspan><tspan fill="url(#title)">CPU</tspan></text>
 <rect x="624" y="314" width="72" height="5" rx="2.5" fill="#22e6ff"/><rect x="704" y="314" width="24" height="5" rx="2.5" fill="#ff4fd8"/>
-<text class="t" font-size="24" fill="#c3cde0"><tspan x="624" y="372">A bit-serial 4-bit CPU in a quarter tile:</tspan><tspan x="624" y="408">five registers and 4096 words of program.</tspan></text>
+<text class="t" font-size="24" fill="#c3cde0"><tspan x="624" y="372">A bit-serial 4-bit CPU in a quarter tile:</tspan><tspan x="624" y="408">five registers, 4096 address space.</tspan></text>
 
 <text class="t b" font-size="15" letter-spacing="2"><tspan x="624" y="474" fill="#5b6b8c">A</tspan><tspan x="656" y="474" fill="#22e6ff">R0 R1 R2 R3</tspan><tspan x="806" y="474" fill="#5b6b8c">FLAGS</tspan><tspan x="878" y="474" fill="#ff4fd8">C Z</tspan><tspan x="940" y="474" fill="#5b6b8c">PC</tspan><tspan x="978" y="474" fill="#ffc857">12 BITS</tspan></text>
-<text class="t" font-size="10.5" letter-spacing="1.5" fill="#5b6b8c"><tspan x="624" y="494">ADD ADC SUB SBC AND OR XOR CMP SHL SHR RLC RRC INC DEC IN JMP JZ JC ...</tspan></text>
+<text class="t" font-size="10.5" letter-spacing="1.5" fill="#5b6b8c"><tspan x="624" y="494">ADD ADC SUB SBC AND OR XOR CMP SHL SHR RLC RRC INC DEC IN OUT LDM STM JMP ...</tspan></text>
 
 <path d="M564 560 H636 L660 538 H1232" fill="none" stroke="#1f3a66" stroke-width="2"/><circle cx="1238" cy="538" r="5" fill="none" stroke="#2b5490" stroke-width="2"/>
 <g class="t b" font-size="15" letter-spacing="1.5" text-anchor="middle">
-  <rect x="624" y="562" width="196" height="36" rx="18" fill="#081a2c" stroke="#22e6ff" stroke-opacity=".6"/><text x="722" y="585" fill="#d9fbff">28 INSTRUCTIONS</text>
+  <rect x="624" y="562" width="196" height="36" rx="18" fill="#081a2c" stroke="#22e6ff" stroke-opacity=".6"/><text x="722" y="585" fill="#d9fbff">31 INSTRUCTIONS</text>
   <rect x="834" y="562" width="176" height="36" rx="18" fill="#081a2c" stroke="#22e6ff" stroke-opacity=".6"/><text x="922" y="585" fill="#d9fbff">40 FLIP-FLOPS</text>
   <rect x="1024" y="562" width="100" height="36" rx="18" fill="#1c0a22" stroke="#ff4fd8" stroke-opacity=".6"/><text x="1074" y="585" fill="#ffe1f8">SKY130</text>
 </g>

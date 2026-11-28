@@ -26,8 +26,17 @@
  *     SBC r   A = A - r - !C (n = 11rr)  B BZ  n   the same if Z
  *   7 AND r   A = A & r      (n = 00rr)  C BNZ n   the same if not Z
  *     OR  r   A = A | r      (n = 01rr)  D BC  n   the same if C
- *     XOR r   A = A ^ r      (n = 10rr)  E IN  n   A = ui_in[3:0]: the host puts input port n there
+ *     XOR r   A = A ^ r      (n = 10rr)  E IN  n   A = ui_in[3:0]: see below
  *     CMP r   flags of A - r (n = 11rr)  F JMP n   PC = the next word, if condition n
+ *
+ * Opcode 9 with n = 4..15 does nothing in the chip.  Those twelve codes, and
+ * IN, are how a program reaches the host, which sees A, R1 and R0 after every
+ * instruction (below):
+ *   E n   IN  p   n = 0..14: the host puts input port p on ui_in[3:0]
+ *   E F   LDM     the host puts mem[{R1, R0}] there
+ *   9 n   OUT p   n = 4 + p, p = 0..10: the host takes A as output port p
+ *   9 F   STM     the host does mem[{R1, R0}] = A
+ * So {R1, R0} is a pointer into 256 nibbles of memory kept by the host.
  *
  * Z follows the result of every instruction 0..9 except ST, and of IN.  C is
  * the carry out of an addition, the inverse of the borrow of a subtraction
@@ -41,9 +50,9 @@
  * address word is consumed whether or not the jump is taken.
  *
  * uo_out, for the host (phase 3 is the last clock of an instruction):
- *   phase 3, clk low    [3:0] = PC[11:8] of the next instruction, [4] = C and
- *                       [5] = Z as they will be after this one
- *   phase 0, clk high   the output port {R1, R0}
+ *   phase 3, clk low    [3:0] = PC[11:8] of the next instruction, [7:4] = A as
+ *                       it will be after this one
+ *   phase 0, clk high   {R1, R0}
  *   phase 0, clk low    PC[7:0]
  * At other times it shows the registers and the PC as they rotate.
  *
@@ -83,7 +92,8 @@ module tt_um_pettit_microcpu (
   wire is_imm  = (op == 4'h1) | (op == 4'h5);                  // ADI CPI
   wire is_arr  = (op == 4'h6) | ((op == 4'h7) & (n[3:2] == 2'b11));   // ADD ADC SUB SBC CMP
   wire is_inc  = (op == 4'h8) & n[3];                          // INC DEC
-  wire is_shr  = (op == 4'h9) & ~n[1];                         // SHR RRC
+  wire is_sh   = (op == 4'h9) & (n[3:2] == 2'b00);             // the shifts; 9 with n >= 4 is for the host
+  wire is_shr  = is_sh & ~n[1];                                // SHR RRC
   wire sub_r   = (op == 4'h7) | n[3];                          // SUB SBC CMP among is_arr
   wire x   = is_inc ? rb : a[0];
   wire y   = is_imm ? (op[2] ? ~nb : nb) :
@@ -115,12 +125,13 @@ module tt_um_pettit_microcpu (
 
   wire is_cmp = (op == 4'h5) | ((op == 4'h7) & (n[3:2] == 2'b11));
   wire is_st  = (op == 4'h8) & (n[3:2] == 2'b01);
-  wire is_alu = ~op[3] | (op == 4'h8) | (op == 4'h9) | (op == 4'hE);
+  wire is_alu = ~op[3] | (op == 4'h8) | is_sh | (op == 4'hE);
   wire wr_a   = run & is_alu & ~is_cmp & ~is_st & ~is_inc;
   wire wr_r   = run & (is_st | is_inc);
   wire wr_z   = run & is_alu & ~is_st;
-  wire wr_c   = run & (is_imm | is_arr | (op == 4'h9));
+  wire wr_c   = run & (is_imm | is_arr | is_sh);
   wire rin    = is_st ? a[0] : res;
+  wire [3:0] a_next = {wr_a ? res : a[0], a[3:1]};
   wire z_next = wr_z ? ((first | z) & ~res) : z;               // zero so far
   wire c_next = (wr_c & last) ? (is_shr ? k : co) : c;
 
@@ -146,7 +157,7 @@ module tt_um_pettit_microcpu (
     end
 
   always @(posedge clk) begin
-    a  <= {wr_a ? res : a[0], a[3:1]};
+    a  <= a_next;
     r0 <= {wr_r & (rs == 2'd0) ? rin : r0[0], r0[3:1]};
     r1 <= {wr_r & (rs == 2'd1) ? rin : r1[0], r1[3:1]};
     r2 <= {wr_r & (rs == 2'd2) ? rin : r2[0], r2[3:1]};
@@ -158,7 +169,7 @@ module tt_um_pettit_microcpu (
     if (run) jt <= cond;
   end
 
-  wire [7:0] low = last ? {pc[7:6], z_next, c_next, ins, pc[11]} : pc[7:0];
+  wire [7:0] low = last ? {a_next, ins, pc[11]} : pc[7:0];
   assign uo_out = clk ? {r1, r0} : low;
 
 endmodule

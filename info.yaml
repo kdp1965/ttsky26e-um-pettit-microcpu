@@ -3,7 +3,7 @@ project:
   title:        "MicroCPU (a bit-serial 4-bit CPU in a micro tile)"      # Project title
   author:       "Ken Pettit"      # Your name
   discord:      "busy_courgette_50064"      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "A bit-serial 4-bit accumulator CPU: four registers, a 12-bit program counter, 28 instructions; a host supplies the program"      # One line description of what your project does
+  description:  "A bit-serial 4-bit accumulator CPU: four registers, a 12-bit program counter, 31 instructions; a host supplies the program and the memory"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     1000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -37,10 +37,10 @@ pinout:
   uo[1]: "PC[1] / R0[1] / next PC[9]"
   uo[2]: "PC[2] / R0[2] / next PC[10]"
   uo[3]: "PC[3] / R0[3] / next PC[11]"
-  uo[4]: "PC[4] / R1[0] / C"
-  uo[5]: "PC[5] / R1[1] / Z"
-  uo[6]: "PC[6] / R1[2]"
-  uo[7]: "PC[7] / R1[3]"
+  uo[4]: "PC[4] / R1[0] / A[0]"
+  uo[5]: "PC[5] / R1[1] / A[1]"
+  uo[6]: "PC[6] / R1[2] / A[2]"
+  uo[7]: "PC[7] / R1[3] / A[3]"
 
   # Bidirectional pins
   uio[0]: ""

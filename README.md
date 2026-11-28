@@ -17,23 +17,24 @@ quarter of a 1x1 tile, with only `clk`, `rst_n`, `ui_in` and `uo_out`). The top 
 ## In short
 
 - A 4-bit accumulator, four 4-bit registers, carry and zero flags, and a 12-bit program
-  counter: 4096 words of program.
-- 28 instructions: add and subtract with carry, AND, OR, XOR, compare, shifts through carry,
-  register increment and decrement, an input instruction, four page branches and a
-  conditional jump to any address.
+  counter: a 4096-word address space.
+- 31 instructions: add and subtract with carry, AND, OR, XOR, compare, shifts through carry,
+  register increment and decrement, four page branches, a conditional jump to any address,
+  input and output ports, and load and store to 256 nibbles of memory addressed by R1:R0.
 - Bit-serial: an instruction takes four clocks, and every register rotates as it runs, so no
   flip-flop needs a hold mux. 40 flip-flops and a one-bit ALU.
-- The program is outside the chip. A host reads the program counter from the outputs and
-  presents each word on the inputs; registers R1 and R0 are an 8-bit output port.
+- The program, the data memory and the ports are outside the chip, kept by a host. It reads
+  the program counter, A, R1 and R0 from the outputs and presents each word on the inputs.
 
 ## Files
 
 | Path | What |
 |------|------|
 | `src/tt_um_pettit_microcpu.v` | The CPU |
-| `tools/microcpu.py` | Assembler and reference model: `python3 tools/microcpu.py test/fib.asm -r 300` |
-| `test/` | cocotb bench: random instructions and `fib.asm` against the model (`make -B`, or `make -B GATES=yes` on the hardened netlist) |
-| `harden/` | Local LibreLane harden: `make harden TAG=r1` |
+| `tools/microcpu.py` | Assembler, reference model and host: `python3 tools/microcpu.py test/mem.asm -r 600` |
+| `test/` | cocotb bench: random words, `fib.asm` and `mem.asm` against the model (`make -B`, or `make -B GATES=yes` on the hardened netlist) |
+| `harden/` | Local LibreLane harden: `make harden TAG=r1`, then `make promote RUN=runs/r1` |
+| `local_build/` | The hardened GDS, LEF and netlist that the `gds` workflow publishes and prechecks |
 
 ## What is Tiny Tapeout?
 

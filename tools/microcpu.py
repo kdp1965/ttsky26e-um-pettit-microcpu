@@ -4,7 +4,7 @@
 """MicroCPU assembler and reference model.
 
     microcpu.py prog.asm            assemble and list
-    microcpu.py prog.asm -r 200     ... and run 200 words, printing the output port when it changes
+    microcpu.py prog.asm -r 200     ... and run 200 words, printing R1:R0 and the output ports when they change
 
 Source: one instruction a line, `label:`, `; comment`.  Operands are numbers
 (0x.., 0b.., decimal), R0..R3, or a label.
@@ -12,7 +12,10 @@ Source: one instruction a line, `label:`, `; comment`.  Operands are numbers
   - BR BZ BNZ BC label: the label must be in the same 16-word page.
     `.page` pads with HALT to the next page.  HALT is a branch to itself.
   - JMP JZ JNZ JC JNC label: two words, the second the 12-bit address.
-  - IN p: A = input port p (the host puts the value in the operand).
+  - IN p (p = 0..14): A = input port p.  OUT p (p = 0..10): output port p = A.
+  - LDM: A = mem[{R1, R0}].  STM: mem[{R1, R0}] = A.  The memory and the ports
+    are the host's (class Host); the chip only ever sees A = ui_in[3:0], and
+    does nothing for OUT and STM.
 
 The ROM is a list of 12-bit words: an instruction is the low 8 bits, the word
 after a jump is an address.
@@ -46,9 +49,15 @@ def assemble(text):
     for pc, s in lines:
         p = s.replace(",", " ").split(); mn = p[0].upper(); arg = p[1] if len(p) > 1 else "0"
         num = lambda t: labels[t] if t in labels else int(t, 0)
+        if mn == "IN" and not 0 <= num(arg) <= 14: raise ValueError("0x%03x: IN port 0..14: %s" % (pc, s))
         if mn in IMM: rom.append((IMM[mn] << 4) | (num(arg) & 15))
         elif mn in REG: rom.append((REG[mn][0] << 4) | (REG[mn][1] * 4 + int(arg.upper().lstrip("R"))))
         elif mn in SHF: rom.append(0x90 | SHF[mn])
+        elif mn == "OUT":
+            if not 0 <= num(arg) <= 10: raise ValueError("0x%03x: OUT port 0..10: %s" % (pc, s))
+            rom.append(0x94 + num(arg))
+        elif mn == "STM": rom.append(0x9F)
+        elif mn == "LDM": rom.append(0xEF)
         elif mn in BRA:
             t = labels[arg] if arg in labels else (pc & 0xFF0) | int(arg, 0)
             if t >> 4 != pc >> 4: raise ValueError("0x%03x: branch to 0x%03x, in another page: %s" % (pc, t, s))
@@ -92,7 +101,8 @@ class Model:
             elif f == 1: self.r[k] = a
             else: res = (rv + (1 if f == 2 else 15)) & 15; self.r[k] = res
         elif op == 9:
-            if n & 2: res, cn = add(a, a, c if n & 1 else 0)
+            if n >= 4: pass                      # OUT, STM: the host's
+            elif n & 2: res, cn = add(a, a, c if n & 1 else 0)
             else: res = (a >> 1) | ((c << 3) if n & 1 else 0); cn = a & 1
         else:
             cond = lambda i: bool((1, self.z, not self.z, self.c, not self.c, 0, 0, 0)[i])
@@ -105,11 +115,34 @@ class Model:
         self.pc = nxt
 
 
+class Host:
+    """What sits on the other side of the pins: the ROM, 256 nibbles of memory, input and output ports."""
+
+    def __init__(self, rom, inputs=None):
+        self.rom = rom; self.mem = [0] * 256; self.out = [0] * 11; self.inputs = inputs or (lambda p: 0)
+
+    def present(self, pc, pend, port):
+        """What to put on ui_in for the word at pc (for a JMP's address, the 12-bit address); port = {R1, R0}."""
+        w = self.rom[pc] if pc < len(self.rom) else 0xA0 | (pc & 15)
+        if pend: return w
+        if w >> 4 == 0xE: return 0xE0 | ((self.mem[port] if w & 15 == 15 else self.inputs(w & 15)) & 15)
+        return w & 0xFF
+
+    def took(self, ui, pend, a, port):
+        """After the word: what the host does with the A and {R1, R0} it read from the pins."""
+        if not pend and ui >> 4 == 9 and ui & 15 >= 4:
+            if ui & 15 == 15: self.mem[port] = a
+            else: self.out[(ui & 15) - 4] = a
+
+
 if __name__ == "__main__":
     rom = assemble(open(sys.argv[1]).read())
     for i, b in enumerate(rom): print("%03x: %03x" % (i, b))
     if "-r" in sys.argv:
-        m = Model(); last = None
+        m = Model(); h = Host(rom); last = None
         for i in range(int(sys.argv[sys.argv.index("-r") + 1])):
-            m.step(rom[m.pc] if m.pc < len(rom) else 0xA0 | (m.pc & 15))
-            if m.port != last: last = m.port; print("word %4d  pc %03x  port %02x (%d)" % (i, m.pc, last, last))
+            pend = m.pend; ui = h.present(m.pc, pend, m.port); m.step(ui); h.took(ui, pend, m.a, m.port)
+            now = (m.port, tuple(h.out))
+            if now != last: last = now; print("word %4d  pc %03x  R1:R0 %02x (%d)  out %s" % (i, m.pc, m.port, m.port, " ".join("%x" % v for v in h.out)))
+        used = max([i for i, v in enumerate(h.mem) if v] + [0])
+        print("mem:", " ".join("%x" % v for v in h.mem[:used + 1]))

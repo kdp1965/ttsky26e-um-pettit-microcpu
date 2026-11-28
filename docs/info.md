@@ -8,8 +8,9 @@ the chip: a host (the RP2040 on the demo board) reads the program counter from `
 presents the word at that address on `ui_in`.
 
 The CPU has a 4-bit accumulator A, four 4-bit registers R0 to R3, a carry flag C, a zero flag
-Z and a 12-bit program counter (PC), for 4096 words of program. Registers R1 and R0 are also
-the 8-bit output port.
+Z and a 12-bit program counter (PC), a 4096-word address space. The host also keeps the
+data memory and the input and output ports: it sees A, R1 and R0 after every instruction,
+and R1 and R0 together are the 8-bit address into that memory.
 
 An instruction takes four clocks and works on one bit per clock, least significant bit first.
 Every register rotates one bit per clock and the PC three, so after four clocks they are back
@@ -27,8 +28,8 @@ another around the end of each instruction:
 
 | When                                  | `uo_out`                                            |
 |---------------------------------------|-----------------------------------------------------|
-| Phase 3 (the last clock), `clk` low   | `[3:0]` = PC[11:8] of the next instruction, `[4]` = C and `[5]` = Z as they will be after this one |
-| Phase 0, `clk` high                   | The output port: R1 in `[7:4]`, R0 in `[3:0]`       |
+| Phase 3 (the last clock), `clk` low   | `[3:0]` = PC[11:8] of the next instruction, `[7:4]` = A as it will be after this one |
+| Phase 0, `clk` high                   | R1 in `[7:4]`, R0 in `[3:0]`                        |
 | Phase 0, `clk` low                    | PC[7:0]                                             |
 
 At other times `uo_out` shows the registers and the PC part-way through their rotation.
@@ -58,22 +59,37 @@ the register instructions the operand is a 2-bit function and a 2-bit register n
 | 8      | 01rr   | ST r        | r = A                        |       |
 | 8      | 10rr   | INC r       | r = r + 1                    | Z     |
 | 8      | 11rr   | DEC r       | r = r - 1                    | Z     |
-| 9      | xx00   | SHR         | A = A >> 1                   | Z C   |
-| 9      | xx01   | RRC         | A = A >> 1, C into bit 3     | Z C   |
-| 9      | xx10   | SHL         | A = A << 1                   | Z C   |
-| 9      | xx11   | RLC         | A = A << 1, C into bit 0     | Z C   |
+| 9      | 0000   | SHR         | A = A >> 1                   | Z C   |
+| 9      | 0001   | RRC         | A = A >> 1, C into bit 3     | Z C   |
+| 9      | 0010   | SHL         | A = A << 1                   | Z C   |
+| 9      | 0011   | RLC         | A = A << 1, C into bit 0     | Z C   |
+| 9      | 4 + p  | OUT p       | output port p = A (p = 0 to 10) |    |
+| 9      | 1111   | STM         | memory[R1:R0] = A            |       |
 | A      | n      | BR n        | PC[3:0] = n                  |       |
 | B      | n      | BZ n        | the same if Z is set         |       |
 | C      | n      | BNZ n       | the same if Z is clear       |       |
 | D      | n      | BC n        | the same if C is set         |       |
-| E      | n      | IN n        | A = input port n             | Z     |
+| E      | p      | IN p        | A = input port p (p = 0 to 14) | Z   |
+| E      | 1111   | LDM         | A = memory[R1:R0]            | Z     |
 | F      | n      | JMP n       | PC = the next word, on condition n |  |
 
 C is the carry out of an addition and the bit shifted out by a shift. After a subtraction or
 a compare it is set when there was no borrow, so `CPI n` then `BC` branches when A >= n.
 
-`IN` loads A from `ui_in[3:0]` like `LDI`: when the host sees an `IN n` in the program, it
-puts the value of its input port `n` in the operand.
+### Memory and ports
+
+The data memory and the ports belong to the host, which is what lets them fit: the chip only
+has to show the host an address and a value.
+
+- `IN p` and `LDM` load A from `ui_in[3:0]` like `LDI`. When the host sees one of them in the
+  program it puts the value there: input port `p`, or the memory nibble at address R1:R0.
+- `OUT p` and `STM` do nothing in the chip. The host, which reads A, R1 and R0 from `uo_out`
+  after every instruction, takes A as output port `p`, or stores it at address R1:R0.
+
+R1:R0 is therefore a pointer into 256 nibbles of read-write memory; `INC` and `DEC` walk it.
+A host can offer more than 256 by using an output port as a bank select.
+
+### Branches and jumps
 
 The branches BR, BZ, BNZ and BC go to word `n` of the 16-word page they are in. A branch to
 itself is a halt.
@@ -95,14 +111,19 @@ Reset the chip with `clk` low. Then, for each word of the program:
 2. Look up the word at that address. For an instruction, put its 8 bits on `ui_in` and give
    four clocks. For the address after a `JMP`, give four clocks with bits 2:0, 5:3, 8:6 and
    11:9 on `ui_in[2:0]` in turn.
-3. Before the fourth rising edge, read the next PC[11:8] and the flags from `uo_out`.
-4. After the fourth rising edge, while `clk` is high, read the output port from `uo_out`.
+3. Before the fourth rising edge, read the next PC[11:8] and A from `uo_out`.
+4. After the fourth rising edge, while `clk` is high, read R1 and R0 from `uo_out`.
+5. If the instruction was `OUT p` or `STM`, act on it with the A, R1 and R0 just read.
 
-`test/fib.asm` is an example: it computes the 8-bit Fibonacci numbers on the output port and
-halts with 233. The cocotb bench in `test/` is such a host. It runs that program, and 20000
-random words, and checks the PC, the flags and the port against the reference model after
-every word.
+For `IN p` or `LDM` in step 2, replace the low four bits of the instruction with the value.
+
+`test/fib.asm` computes the 8-bit Fibonacci numbers in R1:R0 and halts with 233.
+`test/mem.asm` fills 32 nibbles of memory, reads them back, and puts their sum on output
+ports 0 and 1. The cocotb bench in `test/` is such a host: it runs both programs and 30000
+random words, and checks the PC, A, R1 and R0 against the reference model after every word.
+`tools/microcpu.py` has the same host as a Python class.
 
 ## External hardware
 
-A host for the program: the RP2040 on the Tiny Tapeout demo board.
+A host for the program, the data memory and the ports: the RP2040 on the Tiny Tapeout demo
+board.

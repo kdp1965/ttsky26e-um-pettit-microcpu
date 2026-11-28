@@ -1,0 +1,56 @@
+# Tiny Tapeout project information
+project:
+  title:        "MicroCPU (a 4-bit CPU in a micro tile)"      # Project title
+  author:       "Ken Pettit"      # Your name
+  discord:      "busy_courgette_50064"      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
+  description:  "A 4-bit accumulator CPU with four registers and an 8-bit program counter; the program ROM is external"      # One line description of what your project does
+  language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
+  clock_hz:     1000000       # Clock frequency in Hz (or 0 if not applicable)
+
+  # How many tiles your design occupies? A single tile is about 167x108 uM.
+  tiles: "micro"          # micro: a quarter-size experimental tile (clk, rst_n, ui_in, uo_out only)
+
+  # Your top module name must start with "tt_um_". Make it unique by including your github username:
+  top_module:  "tt_um_pettit_microcpu"
+
+  # List your project's source files here.
+  # Source files must be in ./src and you must list each source file separately, one per line.
+  # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
+  source_files:
+    - "tt_um_pettit_microcpu.v"
+
+# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
+# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+pinout:
+  # Inputs
+  ui[0]: "INS[0] (operand)"
+  ui[1]: "INS[1] (operand)"
+  ui[2]: "INS[2] (operand)"
+  ui[3]: "INS[3] (operand)"
+  ui[4]: "INS[4] (opcode)"
+  ui[5]: "INS[5] (opcode)"
+  ui[6]: "INS[6] (opcode)"
+  ui[7]: "INS[7] (opcode)"
+
+  # Outputs
+  uo[0]: "clk low: PC[0], clk high: R0[0]"
+  uo[1]: "clk low: PC[1], clk high: R0[1]"
+  uo[2]: "clk low: PC[2], clk high: R0[2]"
+  uo[3]: "clk low: PC[3], clk high: R0[3]"
+  uo[4]: "clk low: PC[4], clk high: R1[0]"
+  uo[5]: "clk low: PC[5], clk high: R1[1]"
+  uo[6]: "clk low: PC[6], clk high: R1[2]"
+  uo[7]: "clk low: PC[7], clk high: R1[3]"
+
+  # Bidirectional pins
+  uio[0]: ""
+  uio[1]: ""
+  uio[2]: ""
+  uio[3]: ""
+  uio[4]: ""
+  uio[5]: ""
+  uio[6]: ""
+  uio[7]: ""
+
+# Do not change!
+yaml_version: 6

@@ -3,7 +3,7 @@ project:
   title:        "MicroCPU (a bit-serial 4-bit CPU in a micro tile)"      # Project title
   author:       "Ken Pettit"      # Your name
   discord:      "busy_courgette_50064"      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "A bit-serial 4-bit accumulator CPU: four registers, a 12-bit program counter, 31 instructions; a host supplies the program and the memory"      # One line description of what your project does
+  description:  "A bit-serial 4-bit accumulator CPU: four registers, a 12-bit program counter, 35 instructions; a host supplies the program, the memory and the call stack"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     1000000       # Clock frequency in Hz (or 0 if not applicable)
 

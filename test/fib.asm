@@ -13,12 +13,8 @@ loop:   LD  R0
         ST  R0          ; x.lo += y.lo
         LD  R1
         ADC R3          ; x.hi + y.hi + carry
-        BNC ok
-        LD  R0
-        SUB R2
-        ST  R0          ; past 255: put x.lo back, so the port holds the last number
-        HALT
-ok:     ST  R1
+        JC  done        ; past 255
+        ST  R1
         LD  R0
         SUB R2
         ST  R2          ; y.lo = x.lo - y.lo
@@ -26,3 +22,8 @@ ok:     ST  R1
         SBC R3
         ST  R3          ; y.hi
         JMP loop
+        .page
+done:   LD  R0
+        SUB R2
+        ST  R0          ; put x.lo back, so the port holds the last number
+        HALT

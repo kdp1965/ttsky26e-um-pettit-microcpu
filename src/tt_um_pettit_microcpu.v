@@ -2,15 +2,17 @@
  * Copyright (c) 2026 Ken Pettit
  * SPDX-License-Identifier: Apache-2.0
  *
- * MicroCPU: a 4-bit accumulator CPU for a Tiny Tapeout micro tile.
+ * MicroCPU: a bit-serial 4-bit accumulator CPU for a Tiny Tapeout micro tile.
  *
- * The program is outside the chip.  While clk is low uo_out is the 8-bit
- * program counter; the instruction at that address is presented on ui_in
- * (opcode in ui_in[7:4], operand n in ui_in[3:0]) and executed on the rising
- * edge.  While clk is high uo_out is {R1, R0}, the 8-bit output port.
+ * State: A (4), R0..R3 (4 each), carry C, zero Z, PC (12).  The program, 4096
+ * words, is outside the chip: a host presents the word at PC on ui_in.
  *
- * State: A (4), R0..R3 (4 each), carry C, zero Z, PC (8).  30 flip-flops.
- * Reset clears the PC only; a program sets the registers it uses.
+ * An instruction takes four clocks, the least significant bit first.  Every
+ * register rotates one bit a clock, and the PC three, so that after the four
+ * they are back in place; no flip-flop needs a hold mux.  The phase counts
+ * the clocks 0..3 and is 0 after reset.
+ *
+ * ui_in: opcode in [7:4], operand n in [3:0], held for the four clocks.
  *
  *   0 LDI n   A = n                      8 LD  r   A = r           (n = 00rr)
  *   1 ADI n   A = A + n                    ST  r   r = A           (n = 01rr)
@@ -20,29 +22,40 @@
  *   5 CPI n   flags of A - n               RRC     A = {C, A} >> 1 (n = xx01)
  *   6 ADD r   A = A + r      (n = 00rr)    SHL     A = A << 1      (n = xx10)
  *     ADC r   A = A + r + C  (n = 01rr)    RLC     A = {A, C}      (n = xx11)
- *     SUB r   A = A - r      (n = 10rr)  A BR  n   PC[3:0] = n               
+ *     SUB r   A = A - r      (n = 10rr)  A BR  n   PC[3:0] = n
  *     SBC r   A = A - r - !C (n = 11rr)  B BZ  n   the same if Z
  *   7 AND r   A = A & r      (n = 00rr)  C BNZ n   the same if not Z
  *     OR  r   A = A | r      (n = 01rr)  D BC  n   the same if C
- *     XOR r   A = A ^ r      (n = 10rr)  E BNC n   the same if not C
- *     CMP r   flags of A - r (n = 11rr)  F JMP n   PC = n * 16
+ *     XOR r   A = A ^ r      (n = 10rr)  E IN  n   A = ui_in[3:0]: the host puts input port n there
+ *     CMP r   flags of A - r (n = 11rr)  F JMP n   PC = the next word, if condition n
  *
- * Z follows the result of every instruction 0..9 except ST.  C is the carry
- * out of an addition, the inverse of the borrow of a subtraction or compare
- * (so BC after CPI n branches when A >= n), and the bit shifted out; the
- * logic instructions, the loads and INC / DEC leave it alone.
+ * Z follows the result of every instruction 0..9 except ST, and of IN.  C is
+ * the carry out of an addition, the inverse of the borrow of a subtraction
+ * or compare (BC after CPI n branches when A >= n), and the bit shifted out;
+ * the logic instructions, the loads and INC / DEC leave it alone.
  *
- * The program is 16 pages of 16 instructions.  A branch goes to instruction n
- * of the page it is in; one that is not taken goes to PC + 1, as every other
- * instruction does (and so from the end of a page into the next).  JMP n goes
- * to the start of page n.  A branch to itself is a halt.
+ * BR, BZ, BNZ and BC go to word n of the 16-word page they are in; a branch
+ * to itself is a halt.  JMP is two words: the second is a 12-bit address,
+ * which the host presents three bits a clock on ui_in[2:0], bits 2:0 first.
+ * Its conditions: n = 0 always, 1 if Z, 2 if not Z, 3 if C, 4 if not C.  The
+ * address word is consumed whether or not the jump is taken.
+ *
+ * uo_out, for the host (phase 3 is the last clock of an instruction):
+ *   phase 3, clk low    [3:0] = PC[11:8] of the next instruction, [4] = C and
+ *                       [5] = Z as they will be after this one
+ *   phase 0, clk high   the output port {R1, R0}
+ *   phase 0, clk low    PC[7:0]
+ * At other times it shows the registers and the PC as they rotate.
+ *
+ * Reset clears the PC, the phase and the JMP state; a program sets the
+ * registers and flags it uses.
  */
 
 `default_nettype none
 
 module tt_um_pettit_microcpu (
-    input  wire [7:0] ui_in,    // the instruction at PC
-    output wire [7:0] uo_out,   // clk low: PC.  clk high: {R1, R0}
+    input  wire [7:0] ui_in,
+    output wire [7:0] uo_out,
     input  wire       clk,
     input  wire       rst_n
 );
@@ -50,70 +63,102 @@ module tt_um_pettit_microcpu (
   wire [3:0] op = ui_in[7:4];
   wire [3:0] n  = ui_in[3:0];
 
-  reg  [7:0]  pc;
-  reg  [3:0]  a;
-  reg  [15:0] rf;                 // R3..R0
+  reg  [1:0]  ph;                  // which bit this clock works on
+  reg  [11:0] pc;
+  reg  [3:0]  a, r0, r1, r2, r3;
   reg         c, z;
+  reg         k, kp;               // the carries of the ALU and of the PC increment, between clocks
+  reg         pend, jt;            // this word is a JMP's address; and the jump is taken
 
-  wire [3:0] rv = rf[{n[1:0], 2'b00} +: 4];
+  wire first = (ph == 2'd0);
+  wire last  = (ph == 2'd3);
+  wire run   = ~pend;
 
-  // The adder: x + y + ci
+  wire       nb = n[ph];                                       // this clock's bit of the operand
+  wire [1:0] rs = n[1:0];
+  wire       rb = rs[1] ? (rs[0] ? r3[0] : r2[0]) : (rs[0] ? r1[0] : r0[0]);
+
+  // The adder, a bit a clock: x + y + carry
+  wire is_ldi  = (op == 4'h0) | (op == 4'hE);                  // LDI IN
   wire is_imm  = (op == 4'h1) | (op == 4'h5);                  // ADI CPI
   wire is_arr  = (op == 4'h6) | ((op == 4'h7) & (n[3:2] == 2'b11));   // ADD ADC SUB SBC CMP
   wire is_inc  = (op == 4'h8) & n[3];                          // INC DEC
-  wire is_shl  = (op == 4'h9) & n[1];                          // SHL RLC
   wire is_shr  = (op == 4'h9) & ~n[1];                         // SHR RRC
   wire sub_r   = (op == 4'h7) | n[3];                          // SUB SBC CMP among is_arr
-  wire [3:0] x = is_inc ? rv : a;
-  wire [3:0] y = is_imm ? (op[2] ? ~n : n) :
-                 is_arr ? (sub_r ? ~rv : rv) :
-                 is_inc ? {4{n[2]}} :
-                          a;
-  wire ci = is_imm ? op[2] :
-            is_arr ? ((op == 4'h7) ? 1'b1 : (n[2] ? c : n[3])) :
-            is_inc ? ~n[2] :
-                     (n[0] & c);
-  wire [4:0] sum = {1'b0, x} + {1'b0, y} + {4'b0, ci};
+  wire x   = is_inc ? rb : a[0];
+  wire y   = is_imm ? (op[2] ? ~nb : nb) :
+             is_arr ? (sub_r ? ~rb : rb) :
+             is_inc ? n[2] :
+                      a[0];                                    // SHL RLC: A + A
+  wire ci0 = is_imm ? op[2] :
+             is_arr ? ((op == 4'h7) ? 1'b1 : (n[2] ? c : n[3])) :
+             is_inc ? ~n[2] :
+                      (n[0] & c);
+  wire ci  = first ? ci0 : k;
+  wire s   = x ^ y ^ ci;
+  wire co  = (x & y) | (ci & (x ^ y));
 
   // Logic: AND OR XOR with n or a register
-  wire [3:0] m  = op[2] & op[1] ? rv : n;                      // 6, 7: register
+  wire       m  = op[2] & op[1] ? rb : nb;
   wire [1:0] lf = (op == 4'h7) ? n[3:2] : (op[1:0] - 2'd2);    // 0 and, 1 or, 2 xor
-  wire [3:0] lg = (lf == 2'd0) ? (a & m) : (lf == 2'd1) ? (a | m) : (a ^ m);
+  wire       lg = (lf == 2'd0) ? (a[0] & m) : (lf == 2'd1) ? (a[0] | m) : (a[0] ^ m);
   wire is_lg = (op == 4'h2) | (op == 4'h3) | (op == 4'h4) | ((op == 4'h7) & (n[3:2] != 2'b11));
 
-  wire [3:0] res = (op == 4'h0) ? n :
-                   (op == 4'h8) & ~n[3] ? rv :
-                   is_lg ? lg :
-                   is_shr ? {n[0] & c, a[3:1]} :
-                            sum[3:0];
+  // Shift right: the result bit is the next bit up, and at the end C or 0
+  wire sh = last ? (n[0] & c) : a[1];
+
+  wire res = is_ldi ? nb :
+             (op == 4'h8) & ~n[3] ? rb :
+             is_lg  ? lg :
+             is_shr ? sh :
+                      s;
 
   wire is_cmp = (op == 4'h5) | ((op == 4'h7) & (n[3:2] == 2'b11));
   wire is_st  = (op == 4'h8) & (n[3:2] == 2'b01);
-  wire is_alu = ~op[3] | (op == 4'h8) | (op == 4'h9);          // instructions 0..9
-  wire wr_a   = is_alu & ~is_cmp & ~is_st & ~is_inc;
-  wire wr_r   = is_st | is_inc;
-  wire wr_z   = is_alu & ~is_st;
-  wire wr_c   = is_imm | is_arr | (op == 4'h9);
-  wire c_new  = is_shr ? a[0] : sum[4];
+  wire is_alu = ~op[3] | (op == 4'h8) | (op == 4'h9) | (op == 4'hE);
+  wire wr_a   = run & is_alu & ~is_cmp & ~is_st & ~is_inc;
+  wire wr_r   = run & (is_st | is_inc);
+  wire wr_z   = run & is_alu & ~is_st;
+  wire wr_c   = run & (is_imm | is_arr | (op == 4'h9));
+  wire rin    = is_st ? a[0] : res;
+  wire z_next = wr_z ? ((first | z) & ~res) : z;               // zero so far
+  wire c_next = (wr_c & last) ? (is_shr ? k : co) : c;
 
-  // Branches
-  // A BR (1010), B BZ (1011), C BNZ (1100), D BC (1101), E BNC (1110)
-  wire taken = (op == 4'hA) | ((op == 4'hB) & z) | ((op == 4'hC) & ~z) | ((op == 4'hD) & c) | ((op == 4'hE) & ~c);
-  wire [7:0] pc_inc  = pc + 8'd1;
-  wire [7:0] pc_next = (op == 4'hF) ? {n, 4'd0} : taken ? {pc[7:4], n} : pc_inc;
+  // Branches and jumps
+  wire is_br  = (op == 4'hA) | (op == 4'hB) | (op == 4'hC) | (op == 4'hD);
+  wire is_jmp = (op == 4'hF);
+  wire [2:0] sel  = is_jmp ? n[2:0] : {1'b0, ~op[1], op[0]};  // A B C D -> 0 1 2 3
+  wire cond = (sel == 3'd0) | ((sel == 3'd1) & z) | ((sel == 3'd2) & ~z) | ((sel == 3'd3) & c) | ((sel == 3'd4) & ~c);
 
-  // Only the program counter is reset: a program sets what it uses.
+  // The PC, three bits a clock: + 1, or the page branch, or the JMP address
+  wire [3:0] inc    = {1'b0, pc[2:0]} + {3'b0, first | kp};
+  wire [2:0] br_ins = (ph == 2'd0) ? n[2:0] : (ph == 2'd1) ? {pc[2:1], n[3]} : pc[2:0];
+  wire [2:0] ins    = pend ? (jt ? ui_in[2:0] : inc[2:0]) :
+                      (is_br & cond) ? br_ins : inc[2:0];
+
   always @(posedge clk or negedge rst_n)
-    if (!rst_n) pc <= 8'd0;
-    else        pc <= pc_next;
-
-  always @(posedge clk) begin
-      if (wr_a) a <= res;
-      if (wr_r) rf[{n[1:0], 2'b00} +: 4] <= is_st ? a : res;
-      if (wr_z) z <= (res == 4'd0);
-      if (wr_c) c <= c_new;
+    if (!rst_n) begin
+      ph <= 2'd0; pc <= 12'd0; pend <= 1'b0;
+    end else begin
+      ph <= ph + 2'd1;
+      pc <= {ins, pc[11:3]};
+      if (last) pend <= run & is_jmp;
     end
 
-  assign uo_out = clk ? rf[7:0] : pc;
+  always @(posedge clk) begin
+    a  <= {wr_a ? res : a[0], a[3:1]};
+    r0 <= {wr_r & (rs == 2'd0) ? rin : r0[0], r0[3:1]};
+    r1 <= {wr_r & (rs == 2'd1) ? rin : r1[0], r1[3:1]};
+    r2 <= {wr_r & (rs == 2'd2) ? rin : r2[0], r2[3:1]};
+    r3 <= {wr_r & (rs == 2'd3) ? rin : r3[0], r3[3:1]};
+    k  <= is_shr ? (first ? a[0] : k) : co;
+    kp <= inc[3];
+    z  <= z_next;
+    c  <= c_next;
+    if (run) jt <= cond;
+  end
+
+  wire [7:0] low = last ? {pc[7:6], z_next, c_next, ins, pc[11]} : pc[7:0];
+  assign uo_out = clk ? {r1, r0} : low;
 
 endmodule

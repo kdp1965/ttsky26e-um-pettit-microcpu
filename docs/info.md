@@ -1,18 +1,37 @@
 ## How it works
 
-MicroCPU is a 4-bit accumulator CPU that fits in a sky130 'micro' tile. A micro tile has only
-a clock, a reset, eight inputs and eight outputs, so the program is kept outside the chip and
-the eight outputs are shared between the program counter and an output port:
+MicroCPU is a bit-serial 4-bit accumulator CPU that fits in a sky130 'micro' tile. A micro
+tile has only a clock, a reset, eight inputs and eight outputs, so the program is kept outside
+the chip: a host (the RP2040 on the demo board) reads the program counter from `uo_out` and
+presents the word at that address on `ui_in`.
 
-- While `clk` is low, `uo_out` is the 8-bit program counter (PC). The ROM, or the
-  microcontroller playing the ROM, puts the instruction at that address on `ui_in`.
-- On the rising edge of `clk` the instruction is executed.
-- While `clk` is high, `uo_out` is the 8-bit output port: register R1 in the upper four bits
-  and R0 in the lower four.
+The CPU has a 4-bit accumulator A, four 4-bit registers R0 to R3, a carry flag C, a zero flag
+Z and a 12-bit program counter (PC), for 4096 words of program. Registers R1 and R0 are also
+the 8-bit output port.
 
-The CPU has a 4-bit accumulator A, four 4-bit registers R0 to R3, a carry flag C and a zero
-flag Z: 30 flip-flops with the PC. Reset clears the PC only, so a program sets the registers
-it uses.
+An instruction takes four clocks and works on one bit per clock, least significant bit first.
+Every register rotates one bit per clock and the PC three, so after four clocks they are back
+in place. Because nothing ever has to hold still, no flip-flop needs a hold multiplexer, and
+the ALU is one bit wide; that is what makes it fit. A 2-bit phase counter numbers the four
+clocks 0 to 3; it is 0 after reset.
+
+Reset clears the PC, the phase and the jump state. It does not clear the registers or flags,
+so a program sets the ones it uses.
+
+### What the host sees
+
+`uo_out` shows different things through an instruction. The three that matter come one after
+another around the end of each instruction:
+
+| When                                  | `uo_out`                                            |
+|---------------------------------------|-----------------------------------------------------|
+| Phase 3 (the last clock), `clk` low   | `[3:0]` = PC[11:8] of the next instruction, `[4]` = C and `[5]` = Z as they will be after this one |
+| Phase 0, `clk` high                   | The output port: R1 in `[7:4]`, R0 in `[3:0]`       |
+| Phase 0, `clk` low                    | PC[7:0]                                             |
+
+At other times `uo_out` shows the registers and the PC part-way through their rotation.
+
+### Instructions
 
 An instruction is a 4-bit opcode in `ui_in[7:4]` and a 4-bit operand `n` in `ui_in[3:0]`. For
 the register instructions the operand is a 2-bit function and a 2-bit register number `rr`.
@@ -45,36 +64,43 @@ the register instructions the operand is a 2-bit function and a 2-bit register n
 | B      | n      | BZ n        | the same if Z is set         |       |
 | C      | n      | BNZ n       | the same if Z is clear       |       |
 | D      | n      | BC n        | the same if C is set         |       |
-| E      | n      | BNC n       | the same if C is clear       |       |
-| F      | n      | JMP n       | PC = n * 16                  |       |
+| E      | n      | IN n        | A = input port n             | Z     |
+| F      | n      | JMP n       | PC = the next word, on condition n |  |
 
 C is the carry out of an addition and the bit shifted out by a shift. After a subtraction or
 a compare it is set when there was no borrow, so `CPI n` then `BC` branches when A >= n.
 
-The program space is 16 pages of 16 instructions. A branch goes to instruction `n` of the
-page it is in, and `JMP n` goes to the start of page `n`. Every other instruction, and a
-branch that is not taken, goes on to PC + 1, from the end of one page into the next. A branch
-to itself is a halt.
+`IN` loads A from `ui_in[3:0]` like `LDI`: when the host sees an `IN n` in the program, it
+puts the value of its input port `n` in the operand.
+
+The branches BR, BZ, BNZ and BC go to word `n` of the 16-word page they are in. A branch to
+itself is a halt.
+
+`JMP` reaches anywhere. It is two words: the second is a 12-bit address, which the host
+presents three bits per clock on `ui_in[2:0]`, bits 2:0 first. The operand of `JMP` is a
+condition: 0 always, 1 if Z is set, 2 if Z is clear, 3 if C is set, 4 if C is clear (the
+assembler's JMP, JZ, JNZ, JC and JNC). The address word is consumed whether or not the jump
+is taken.
 
 `tools/microcpu.py` in the repository is an assembler and a reference model of the CPU.
 
 ## How to test
 
-Reset the chip with `clk` low, then for each instruction:
+Reset the chip with `clk` low. Then, for each word of the program:
 
-1. Read the PC from `uo_out`.
-2. Put the instruction at that address on `ui_in`.
-3. Raise `clk`. The output port can now be read from `uo_out`.
-4. Lower `clk`.
+1. Read PC[7:0] from `uo_out` (`clk` is low, phase 0). After reset PC[11:8] is 0; from then
+   on it was read in step 3 of the word before.
+2. Look up the word at that address. For an instruction, put its 8 bits on `ui_in` and give
+   four clocks. For the address after a `JMP`, give four clocks with bits 2:0, 5:3, 8:6 and
+   11:9 on `ui_in[2:0]` in turn.
+3. Before the fourth rising edge, read the next PC[11:8] and the flags from `uo_out`.
+4. After the fourth rising edge, while `clk` is high, read the output port from `uo_out`.
 
 `test/fib.asm` is an example: it computes the 8-bit Fibonacci numbers on the output port and
-halts with 233. The cocotb bench in `test/` runs it, and 20000 random instructions, against
-the reference model.
+halts with 233. The cocotb bench in `test/` is such a host. It runs that program, and 20000
+random words, and checks the PC, the flags and the port against the reference model after
+every word.
 
 ## External hardware
 
-Something to hold the program: the RP2040 on the Tiny Tapeout demo board, or a parallel ROM
-with its address on `uo_out` and its data on `ui_in`. The ROM needs no address latch, because
-the instruction only has to be valid at the rising edge of `clk`. To hold the output port
-while `clk` is low, add a transparent latch on `uo_out` that is open while `clk` is high (a
-74HC573 with `clk` on its latch enable).
+A host for the program: the RP2040 on the Tiny Tapeout demo board.

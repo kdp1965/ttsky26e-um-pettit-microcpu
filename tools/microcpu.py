@@ -4,76 +4,80 @@
 """MicroCPU assembler and reference model.
 
     microcpu.py prog.asm            assemble and list
-    microcpu.py prog.asm -r 200     ... and run 200 instructions, printing the output port when it changes
+    microcpu.py prog.asm -r 200     ... and run 200 words, printing the output port when it changes
 
 Source: one instruction a line, `label:`, `; comment`.  Operands are numbers
-(0x.., 0b.., decimal), R0..R3, or a label.  A branch must be to a label in its
-own 16-instruction page, and JMP to a label at the start of a page: `.page`
-pads with HALT to the next one.  HALT is a branch to itself.
+(0x.., 0b.., decimal), R0..R3, or a label.
+
+  - BR BZ BNZ BC label: the label must be in the same 16-word page.
+    `.page` pads with HALT to the next page.  HALT is a branch to itself.
+  - JMP JZ JNZ JC JNC label: two words, the second the 12-bit address.
+  - IN p: A = input port p (the host puts the value in the operand).
+
+The ROM is a list of 12-bit words: an instruction is the low 8 bits, the word
+after a jump is an address.
 """
 import re
 import sys
 
-IMM = {"LDI": 0, "ADI": 1, "ANI": 2, "ORI": 3, "XRI": 4, "CPI": 5}
+IMM = {"LDI": 0, "ADI": 1, "ANI": 2, "ORI": 3, "XRI": 4, "CPI": 5, "IN": 14}
 REG = {"ADD": (6, 0), "ADC": (6, 1), "SUB": (6, 2), "SBC": (6, 3), "AND": (7, 0), "OR": (7, 1), "XOR": (7, 2), "CMP": (7, 3),
        "LD": (8, 0), "ST": (8, 1), "INC": (8, 2), "DEC": (8, 3)}
 SHF = {"SHR": 0, "RRC": 1, "SHL": 2, "RLC": 3}
-BRA = {"BR": 10, "BZ": 11, "BNZ": 12, "BC": 13, "BNC": 14}
+BRA = {"BR": 10, "BZ": 11, "BNZ": 12, "BC": 13}
+JMP = {"JMP": 0, "JZ": 1, "JNZ": 2, "JC": 3, "JNC": 4}
 
 
 def assemble(text):
-    """-> list of bytes (the ROM, from address 0)."""
-    lines = []; labels = {}
+    """-> list of 12-bit words (the ROM, from address 0)."""
+    lines = []; labels = {}; pc = 0           # lines: (address, source)
     for raw in text.splitlines():
         s = raw.split(";")[0].strip()
         while True:
             m = re.match(r"(\w+):\s*(.*)", s)
             if not m: break
-            labels[m.group(1)] = len(lines); s = m.group(2)
-        if s in (".page", ".align"):
-            while len(lines) % 16: lines.append("HALT")
+            labels[m.group(1)] = pc; s = m.group(2)
+        if s == ".page":
+            while pc % 16: lines.append((pc, "HALT")); pc += 1
             continue
-        if s: lines.append(s)
-
-    def val(t, pc):
-        m = re.fullmatch(r"(lo|hi)\((\w+)\)", t)
-        if m: v = labels[m.group(2)]; return (v & 15) if m.group(1) == "lo" else (v >> 4)
-        if t in labels: return labels[t]
-        return int(t, 0)
+        if s: lines.append((pc, s)); pc += 2 if s.split()[0].upper() in JMP else 1
 
     rom = []
-    for pc, s in enumerate(lines):
+    for pc, s in lines:
         p = s.replace(",", " ").split(); mn = p[0].upper(); arg = p[1] if len(p) > 1 else "0"
-        if mn in IMM: op, n = IMM[mn], val(arg, pc)
-        elif mn in REG: op, n = REG[mn][0], REG[mn][1] * 4 + int(arg.upper().lstrip("R"))
-        elif mn in SHF: op, n = 9, SHF[mn]
+        num = lambda t: labels[t] if t in labels else int(t, 0)
+        if mn in IMM: rom.append((IMM[mn] << 4) | (num(arg) & 15))
+        elif mn in REG: rom.append((REG[mn][0] << 4) | (REG[mn][1] * 4 + int(arg.upper().lstrip("R"))))
+        elif mn in SHF: rom.append(0x90 | SHF[mn])
         elif mn in BRA:
-            op = BRA[mn]; t = labels[arg] if arg in labels else (pc & 0xF0) | int(arg, 0)
-            if t >> 4 != pc >> 4: raise ValueError("0x%02x: branch to 0x%02x, in another page: %s" % (pc, t, s))
-            n = t & 15
-        elif mn == "JMP":
-            op = 15; n = (labels[arg] >> 4) if arg in labels else int(arg, 0)
-            if arg in labels and labels[arg] & 15: raise ValueError("line %d: JMP to %s at 0x%02x, not a multiple of 16" % (pc, arg, labels[arg]))
-        elif mn == "HALT": op, n = 10, pc & 15
-        elif mn == "NOP": op, n = 3, 0          # ORI 0 (it does set Z from A)
-        else: raise ValueError("line %d: %s" % (pc, s))
-        rom.append((op << 4) | (n & 15))
+            t = labels[arg] if arg in labels else (pc & 0xFF0) | int(arg, 0)
+            if t >> 4 != pc >> 4: raise ValueError("0x%03x: branch to 0x%03x, in another page: %s" % (pc, t, s))
+            rom.append((BRA[mn] << 4) | (t & 15))
+        elif mn in JMP: rom += [0xF0 | JMP[mn], num(arg) & 0xFFF]
+        elif mn == "HALT": rom.append(0xA0 | (pc & 15))
+        elif mn == "NOP": rom.append(0x30)       # ORI 0 (it does set Z from A)
+        else: raise ValueError("0x%03x: %s" % (pc, s))
     return rom
 
 
 class Model:
-    def __init__(self): self.pc = 0; self.a = 0; self.r = [0, 0, 0, 0]; self.c = 0; self.z = 0
+    """One step() per word (four clocks).  For an instruction the argument is ui_in; for a JMP's address word, the address."""
 
-    def reset(self): self.pc = 0          # the chip's reset: the PC only
+    def __init__(self): self.pc = 0; self.a = 0; self.r = [0, 0, 0, 0]; self.c = 0; self.z = 0; self.pend = 0; self.jt = 0
+
+    def reset(self): self.pc = 0; self.pend = 0          # the chip's reset: not the registers or flags
 
     @property
     def port(self): return (self.r[1] << 4) | self.r[0]
 
-    def step(self, ins):
-        op, n = ins >> 4, ins & 15; k = n & 3; f = n >> 2; a = self.a; rv = self.r[k]; c = self.c
-        res = None; cn = None; pc = (self.pc + 1) & 255
+    def step(self, w):
+        nxt = (self.pc + 1) & 0xFFF
+        if self.pend:
+            self.pc = (w & 0xFFF) if self.jt else nxt; self.pend = 0; return
+        op, n = (w >> 4) & 15, w & 15; k = n & 3; f = n >> 2; a = self.a; rv = self.r[k]; c = self.c
+        res = None; cn = None
         add = lambda x, y, ci: ((x + y + ci) & 15, (x + y + ci) >> 4)
-        if op == 0: res = n
+        if op in (0, 14): res = n
         elif op == 1: res, cn = add(a, n, 0)
         elif op == 2: res = a & n
         elif op == 3: res = a | n
@@ -90,21 +94,22 @@ class Model:
         elif op == 9:
             if n & 2: res, cn = add(a, a, c if n & 1 else 0)
             else: res = (a >> 1) | ((c << 3) if n & 1 else 0); cn = a & 1
-        elif op == 15: pc = n << 4
         else:
-            if (True, self.z, not self.z, self.c, not self.c)[op - 10]: pc = (self.pc & 0xF0) | n
+            cond = lambda i: bool((1, self.z, not self.z, self.c, not self.c, 0, 0, 0)[i])
+            if op == 15: self.jt = int(cond(n & 7)); self.pend = 1
+            elif cond(op - 10): nxt = (self.pc & 0xFF0) | n
         if res is not None:
             self.z = int(res == 0)
-            if op < 8 and not (op == 5 or (op == 7 and f == 3)) or op == 9 or (op == 8 and f == 0): self.a = res
+            if not (op == 5 or (op == 7 and f == 3) or (op == 8 and f >= 2)): self.a = res
         if cn is not None: self.c = cn
-        self.pc = pc
+        self.pc = nxt
 
 
 if __name__ == "__main__":
     rom = assemble(open(sys.argv[1]).read())
-    for i, b in enumerate(rom): print("%02x: %02x" % (i, b))
+    for i, b in enumerate(rom): print("%03x: %03x" % (i, b))
     if "-r" in sys.argv:
         m = Model(); last = None
         for i in range(int(sys.argv[sys.argv.index("-r") + 1])):
             m.step(rom[m.pc] if m.pc < len(rom) else 0xA0 | (m.pc & 15))
-            if m.port != last: last = m.port; print("step %4d  pc %02x  port %02x (%d)" % (i, m.pc, last, last))
+            if m.port != last: last = m.port; print("word %4d  pc %03x  port %02x (%d)" % (i, m.pc, last, last))

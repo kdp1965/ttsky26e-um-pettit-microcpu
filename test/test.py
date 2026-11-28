@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Ken Pettit
 # SPDX-License-Identifier: Apache-2.0
-"""The bench plays the ROM: with clk low it reads the program counter from
-uo_out and puts the instruction at that address on ui_in; with clk high it
-reads the output port.  Both are checked against the model in
-tools/microcpu.py after every instruction.
+"""The bench is the host.  For every word (four clocks) it presents the
+instruction, or a JMP's address three bits a clock, and reads from uo_out what
+the chip shows a host: PC[11:8] and the flags on the last clock, then the
+output port, then PC[7:0].  All are checked against tools/microcpu.py.
 
-  - random instructions (STEPS from the environment, default 20000), with a
-    reset now and then;
+  - random words (STEPS from the environment, default 20000), with a reset
+    now and then;
   - the Fibonacci program test/fib.asm, to its HALT with 233 on the port.
 """
 import os
@@ -32,40 +32,42 @@ async def reset(dut):
     await Timer(HALF, unit="ns")
 
 
+async def word(dut, m, w, what, check=True):
+    """Four clocks.  w: ui_in for an instruction, the 12-bit address after a JMP.  clk is low on entry and on exit.
+    check=False: the registers and flags are not known yet, so only the PC is compared."""
+    lo = int(dut.uo_out.value)
+    assert lo == m.pc & 0xFF, "%s: PC[7:0] %02x, model PC %03x" % (what, lo, m.pc)
+    operand = m.pend
+    m.step(w)
+    for ph in range(4):
+        dut.ui_in.value = ((w >> (3 * ph)) & 7) if operand else w
+        await Timer(HALF, unit="ns")
+        if ph == 3:
+            if check:
+                v = int(dut.uo_out.value)
+            else:   # the flag bits may be unknown: take PC[11:8] only
+                v = int(str(dut.uo_out.value)[-4:], 2) | (m.z << 5) | (m.c << 4)
+            assert v & 0x3F == (m.z << 5) | (m.c << 4) | (m.pc >> 8), \
+                "%s after %03x: Z C PC[11:8] = %d %d %x, model %d %d %x" % (what, w, v >> 5 & 1, v >> 4 & 1, v & 15, m.z, m.c, m.pc >> 8)
+        dut.clk.value = 1
+        await Timer(HALF, unit="ns")
+        if ph == 3 and check:
+            port = int(dut.uo_out.value)
+            assert port == m.port, "%s after %03x: port %02x, model %02x" % (what, w, port, m.port)
+        dut.clk.value = 0
+    await Timer(1, unit="ns")
+
+
 INIT = assemble("LDI 0\n ST R0\n ST R1\n ST R2\n ST R3\n ADI 0")   # every register, C and Z
 
 
 async def start(dut):
-    """Reset, then the instructions that give every flop a value (reset clears the PC only)."""
+    """Reset, then the instructions that give every flop a value (reset clears the PC and the phase only)."""
     await reset(dut)
-    for ins in INIT:
-        dut.ui_in.value = ins
-        await Timer(HALF, unit="ns")
-        dut.clk.value = 1
-        await Timer(HALF, unit="ns")
-        dut.clk.value = 0
-    await Timer(1, unit="ns")
     m = Model()
-    for ins in INIT:
-        m.step(ins)
+    for i, w in enumerate(INIT):
+        await word(dut, m, w, "init %d" % i, check=False)
     return m
-
-
-async def step(dut, m, rom, what, port=True):
-    """One instruction; clk is low on entry and on exit.  port=False: do not compare the port."""
-    pc = int(dut.uo_out.value)
-    assert pc == m.pc, "%s: PC %02x, model %02x" % (what, pc, m.pc)
-    ins = rom(pc)
-    dut.ui_in.value = ins
-    await Timer(HALF, unit="ns")
-    dut.clk.value = 1
-    m.step(ins)
-    await Timer(HALF, unit="ns")
-    got = int(dut.uo_out.value) if port else m.port
-    assert got == m.port, "%s after %02x at %02x: port %02x, model %02x" % (what, ins, pc, got, m.port)
-    dut.clk.value = 0
-    await Timer(1, unit="ns")
-    return ins
 
 
 @cocotb.test()
@@ -73,18 +75,21 @@ async def test_random(dut):
     rng = random.Random(1)
     steps = int(os.environ.get("STEPS", "20000"))
     m = await start(dut)
-    seen = set()
+    seen = set(); jumps = [0, 0]
     for i in range(steps):
-        r = rng.random()
-        # mostly ALU instructions, so that the state gets around; every instruction and operand occurs
-        ins = rng.randrange(256) if r < 0.5 else rng.randrange(0xA0)
-        got = await step(dut, m, lambda pc: ins, "step %d" % i)
-        seen.add(got)
+        if m.pend:
+            w = rng.randrange(4096); jumps[m.jt] += 1
+        else:
+            r = rng.random()
+            # mostly ALU instructions, so that the state gets around; every instruction and operand occurs
+            w = rng.randrange(256) if r < 0.5 else rng.randrange(0xA0)
+            seen.add(w)
+        await word(dut, m, w, "word %d" % i)
         if rng.random() < 0.002:
             await reset(dut)
             m.reset()
     assert len(seen) == 256, "only %d of 256 instructions were tried" % len(seen)
-    dut._log.info("%d random instructions, all 256 encodings, PC and port equal to the model", steps)
+    dut._log.info("%d random words, all 256 instructions, %d jumps taken and %d not: PC, flags and port equal to the model", steps, jumps[1], jumps[0])
 
 
 @cocotb.test()
@@ -93,17 +98,12 @@ async def test_fibonacci(dut):
         rom = assemble(f.read())
     await reset(dut)
     m = Model()
-    m.r = [9, 9, 9, 9]          # the program must not depend on what the registers held
-    ports = []
-    for i in range(2000):
-        pc_before = m.pc
-        ins = await step(dut, m, lambda pc: rom[pc], "fib step %d" % i, port=i >= 3)   # by then it has set R0 and R1
-        p = int(m.port)
-        if ins >> 4 == 0xA and ins & 15 == pc_before & 15:
+    for i in range(3000):
+        pc = m.pc
+        await word(dut, m, rom[pc], "fib word %d" % i, check=i >= 10)   # by then it has set the registers and both flags
+        if m.pc == pc:
             break
-        if not ports or ports[-1] != p:
-            ports.append(p)
     else:
         assert False, "no HALT"
     assert m.port == 233, "halted with %d on the port" % m.port
-    dut._log.info("halted after %d instructions with %d on the port", i + 1, m.port)
+    dut._log.info("halted after %d words with %d on the port", i + 1, m.port)

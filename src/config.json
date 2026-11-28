@@ -34,6 +34,9 @@
   "CTS_ROOT_BUFFER": "sky130_fd_sc_hd__clkbuf_4",
   "CTS_CLK_BUFFERS": ["sky130_fd_sc_hd__clkbuf_2", "sky130_fd_sc_hd__clkbuf_4"],
 
+  "//": "No buffer on each input port: the nine delay buffers it adds are 90 um2 (3% of the tile), and with them GitHub's flow could not place its last hold buffer (DPL-0036). The Tiny Tapeout mux drives ui_in.",
+  "DESIGN_REPAIR_BUFFER_INPUT_PORTS": 0,
+
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
   "RUN_LINTER": 1,
   "LINTER_INCLUDE_PDK_MODELS": 1,

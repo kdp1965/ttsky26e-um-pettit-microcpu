@@ -33,7 +33,7 @@
 <text x="618" y="288" class="t b" font-size="124" fill="url(#title)" filter="url(#tglow)" opacity=".55"><tspan>Micro</tspan><tspan>CPU</tspan></text>
 <text x="618" y="288" class="t b" font-size="124"><tspan fill="#f4f8ff">Micro</tspan><tspan fill="url(#title)">CPU</tspan></text>
 <rect x="624" y="314" width="72" height="5" rx="2.5" fill="#22e6ff"/><rect x="704" y="314" width="24" height="5" rx="2.5" fill="#ff4fd8"/>
-<text class="t" font-size="24" fill="#c3cde0"><tspan x="624" y="366">A bit-serial 4-bit CPU in a quarter tile:</tspan><tspan x="624" y="400">five registers, 4096 instructions.</tspan></text>
+<text class="t" font-size="24" fill="#c3cde0"><tspan x="624" y="366">A bit-serial 4-bit CPU in a quarter tile:</tspan><tspan x="624" y="400">five registers, 4096 program space.</tspan></text>
 <text class="t b" font-size="15" letter-spacing="2"><tspan x="624" y="446" fill="#5b6b8c">EXT RAM</tspan><tspan x="713" y="446" fill="#22e6ff">256 NIBBLES</tspan><tspan x="858" y="446" fill="#5b6b8c">IN</tspan><tspan x="892" y="446" fill="#ff4fd8">15 PORTS</tspan><tspan x="1004" y="446" fill="#5b6b8c">OUT</tspan><tspan x="1049" y="446" fill="#ffc857">10 PORTS</tspan></text>
 
 <text class="t b" font-size="15" letter-spacing="2"><tspan x="624" y="478" fill="#5b6b8c">A</tspan><tspan x="656" y="478" fill="#22e6ff">R0 R1 R2 R3</tspan><tspan x="806" y="478" fill="#5b6b8c">FLAGS</tspan><tspan x="878" y="478" fill="#ff4fd8">C Z</tspan><tspan x="940" y="478" fill="#5b6b8c">PC</tspan><tspan x="978" y="478" fill="#ffc857">12 BITS</tspan></text>

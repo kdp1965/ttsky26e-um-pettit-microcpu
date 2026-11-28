@@ -12,8 +12,8 @@ copies host/microcpu_host.py and the test files to the board's flash, then:
     {R1, R0} and PC with tools/microcpu.py;
   - runs test/fib.asm, test/mem.asm and test/count.asm with the board as the
     host (its memory, its ports), with Cpu's compiled loop and then with
-    FastCpu (the PIO and DMA fetching the program; --fhalf, --flate), and
-    compares where they end with the model's host.
+    FastCpu (the PIO and DMA fetching the program and serving the memory;
+    --fhalf, --flate), and compares where they end with the model's host.
 
 The defaults give a 500 kHz project clock.  For a fast one put the PIO on the
 system clock (--freq 0) and read late: on the FPGA breakout (TTDBv3, RP2350B
@@ -83,13 +83,13 @@ for name in %r:
     t = time.ticks_ms(); n = cpu.run("/mc_" + name + ".rom"); t = time.ticks_diff(time.ticks_ms(), t)
     print("RESULT run", name, n, cpu.pc, cpu.r, cpu.a, cpu.flags, bytes(cpu.out).hex(), bytes(cpu.mem).hex(), t)
 cpu.close()
-fast = microcpu_host.FastCpu(tt, half=%d, late=%d)
+fast = microcpu_host.FastCpu(tt, half=%d, late=%d, lat=%d, wait=%d, gap=%d)
 for name in %r:
-    for i in range(256): fast.mem[i] = 0
+    fast.clear()
     for i in range(11): fast.out[i] = 0
     fast.load("/mc_" + name + ".rom")
     us = fast.run()
-    print("RESULT fast", name, us, fast.pc, fast.r, fast.a, fast.traps, bytes(fast.out).hex(), bytes(fast.mem).hex())
+    print("RESULT fast", name, us, fast.pc, fast.r, fast.a, fast.traps, bytes(fast.out).hex(), fast.memory().hex())
 fast.close()
 '''
 
@@ -99,8 +99,9 @@ def main():
     ap.add_argument("--port", default="auto"); ap.add_argument("--words", type=int, default=20000); ap.add_argument("--freq", type=int, default=2000000, help="of the PIO; 0: the RP2's system clock")
     ap.add_argument("--half", type=int, default=2, help="PIO cycles in half a project clock"); ap.add_argument("--late", type=int, default=0, help="read the pins this many PIO cycles after the half-clock")
     ap.add_argument("--fhalf", type=int, default=6, help="FastCpu: PIO (system clock) cycles in half a project clock"); ap.add_argument("--flate", type=int, default=3)
+    ap.add_argument("--flat", type=int, default=3); ap.add_argument("--fwait", type=int, default=4); ap.add_argument("--fgap", type=int, default=4)
     a = ap.parse_args()
-    progs = ["fib", "mem", "count"]; d = tempfile.mkdtemp(); mp = ["mpremote", "connect", a.port]
+    progs = ["fib", "mem", "memrw", "count"]; d = tempfile.mkdtemp(); mp = ["mpremote", "connect", a.port]
     stim, exp = random_stream(a.words)
     files = {"mc_stim.bin": stim, "mc_exp.bin": exp}
     want = {}
@@ -113,11 +114,12 @@ def main():
         open(os.path.join(d, name), "wb").write(data); cmd += ["cp", os.path.join(d, name), ":/" + name, "+"]
     cmd += ["cp", os.path.join(HERE, "microcpu_host.py"), ":/microcpu_host.py"]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-    script = os.path.join(d, "board.py"); open(script, "w").write(BOARD % (a.freq, a.half, a.late, a.half, progs, a.fhalf, a.flate, progs))
+    script = os.path.join(d, "board.py"); open(script, "w").write(BOARD % (a.freq, a.half, a.late, a.half, progs, a.fhalf, a.flate, a.flat, a.fwait, a.fgap, progs))
     out = subprocess.run(mp + ["run", script], capture_output=True, text=True)
     res = [l.split(None, 2) for l in out.stdout.splitlines() if l.startswith("RESULT")]
-    if not res:
-        print(out.stdout[-2000:], out.stderr[-2000:]); sys.exit("no result from the board")
+    if not res or "Traceback" in out.stdout + out.stderr:
+        print("\n".join(l for l in (out.stdout + out.stderr).splitlines() if not l.startswith(("BOOT", "RESULT")))[-2000:])
+        if not res: sys.exit("no result from the board")
     ok = True
     for _, kind, rest in res:
         if kind == "clock":

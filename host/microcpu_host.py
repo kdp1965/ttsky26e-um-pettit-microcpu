@@ -24,9 +24,9 @@ clocks, and returns the four things the chip shows a host, low byte first:
     cpu.close()
 
 Cpu asks the RP2 for every word.  FastCpu does not: the PIO turns the program
-counter it reads into the address of a table entry, two DMA channels fetch
-that entry into the PIO, and only the instructions that are the host's (IN,
-LDM, OUT, STM) reach Python, through an interrupt.
+counter it reads into the address of a table entry and DMA channels fetch that
+entry into the PIO; LDM and STM are served the same way from a table that is
+the memory; only IN and OUT reach Python, through an interrupt.
 
     fast = microcpu_host.FastCpu(tt)            # an 11 MHz clock on a 133 MHz RP2350
     fast.load("/fib.rom")
@@ -215,34 +215,67 @@ def _loop(rom, n: int, mem, out, inp, limit: int, st):
 
 
 # ---------------------------------------------------------------------------
-# FastCpu: the PIO and the DMA fetch the program without the processor
+# FastCpu: the PIO and the DMA fetch the program and serve the memory without the processor
+#
+#   PIO1 sm0  fetch   the PC from the pins -> the address of a program table entry -> (DMA a, b) -> its
+#                     two words back: what kind of instruction, and its four ui_in bytes
+#   PIO2 sm0  read    {R1, R0} after every instruction -> the address of a memory cell -> (DMA c, d) ->
+#                     that cell to fetch, which uses it if the next instruction is LDM
+#   PIO2 sm1  write   on STM: A and {R1, R0} -> two addresses -> (DMA x, e) -> one word copied from a
+#                     table of the sixteen possible cells into the memory
+#   PIO2 sm2  watch   A after every instruction -> (DMA f) -> a word of RAM, for IN and OUT, which are
+#                     Python's: an interrupt, and fetch waits for the word
+#
+# A memory cell is the four ui_in bytes that load it: 0xE0 | nibble, four times.
 
 PIO1 = 0x50300000
+PIO2 = 0x50400000
 DMA = 0x50000000
 DREQ_PIO1_TX0 = 8
 DREQ_PIO1_RX0 = 12
+DREQ_PIO2_RX0 = 20
 ENDLESS = 0xF0000001            # RP2350: a transfer count that does not run out
+IRQ_NEXT_5 = 0xC01D             # "irq next 5": raise flag 5 of the next PIO block (RP2350)
+PLAIN, LDM, STM, TRAP = 0, 1, 2, 3
 
 
-def _fetch_program(half, late):
-    H = half
-    S = late
+def _fast_programs(H, S, L, D2, G):
+    """H: PIO cycles in half a clock.  S: a byte is read S cycles after its half-clock ended.
+    L: cycles from an edge of clk to the instruction after the wait that saw it.
+    D2: cycles the memory address waits, so that a store before it has landed.
+    G: more cycles before fetch asks for the next entry, so that the memory cell is there first."""
+    wake = IRQ_NEXT_5               # inside an asm_pio function only its own names and these are known
+    CLK = CLK_PIN                   # MicroPython takes the PIO's GPIO base off a wait's GPIO number
 
     @rp2.asm_pio(out_init=(rp2.PIO.OUT_LOW,) * 8, sideset_init=rp2.PIO.OUT_LOW,
                  out_shiftdir=rp2.PIO.SHIFT_RIGHT, in_shiftdir=rp2.PIO.SHIFT_LEFT,
                  autopull=True, pull_thresh=32)
     def fetch():
-        # y = the table's address >> 15.  The entry for a PC is at (y << 15) | (PC << 3).
+        # y = the program table's address >> 15.  The entry for a PC is at (y << 15) | (PC << 3).
         mov(isr, y).side(0)             # after reset: PC[11:8] = 0
         in_(null, 4).side(0)
         wrap_target()
         in_(pins, 8).side(0)            # PC[7:0]
         in_(null, 3).side(0)
-        push().side(0)                  # the address: DMA takes it and brings the two words of the entry
-        out(x, 32).side(0)              # the first: is this one the host's?
-        jmp(not_x, "go").side(0)
-        irq(0).side(0)                  # yes: tell it ...
-        out(null, 32).side(0)           # ... drop the table's word; the next out waits for the host's
+        push().side(0)                  # the address: DMA brings the two words of the entry
+        out(isr, 32).side(0)            # (first, already waiting: the memory cell at {R1, R0})
+        out(x, 32).side(0)              # the kind of instruction
+        jmp(not_x, "go").side(0)        # PLAIN
+        jmp(x_dec, "k1").side(0)
+        label("k1")
+        jmp(not_x, "ldm").side(0)
+        jmp(x_dec, "k2").side(0)
+        label("k2")
+        jmp(not_x, "stm").side(0)
+        irq(0).side(0)                  # TRAP: tell Python,
+        out(null, 32).side(0)           # drop the table's word; the next out waits for Python's
+        jmp("go").side(0)
+        label("ldm")
+        out(null, 32).side(0)           # LDM: the memory cell in place of the table's word
+        mov(osr, isr).side(0)
+        jmp("go").side(0)
+        label("stm")
+        word(wake).side(0)              # STM: wake the writer
         label("go")
         out(pins, 8).side(0)[H - 1]     # phase 0
         mov(isr, y).side(1)[H - 1]
@@ -251,85 +284,168 @@ def _fetch_program(half, late):
         out(pins, 8).side(0)[H - 1]     # phase 2
         nop().side(1)[H - 1]
         out(pins, 8).side(0)[H - 1]     # phase 3
-        irq(4).side(1)[S - 1]           # the fourth edge; the watcher follows it
+        nop().side(1)[S - 1]            # the fourth edge
         in_(pins, 4).side(1)[H - S - 1] # PC[11:8], read late
-        nop().side(0)[15]               # clk low: PC[7:0] settles
+        nop().side(0)[15]               # clk low: PC[7:0] settles, and the memory cell arrives
+        nop().side(0)[G]
         wrap()
 
-    @rp2.asm_pio(in_shiftdir=rp2.PIO.SHIFT_RIGHT, autopush=True, push_thresh=16)
-    def watch():
-        # A and {R1, R0} after every instruction, at the same moments as the PC[11:8] above
+    # The three below follow clk: after the third falling
+    # edge of a word, phase 3 has begun; A is read H + S cycles later and {R1, R0} 2H + S.
+
+    @rp2.asm_pio(in_shiftdir=rp2.PIO.SHIFT_LEFT)
+    def read():
+        # y = the memory block's address >> 11.  Cell r is at (y << 11) | (r << 2).
         wrap_target()
-        wait(1, irq, 4)[S - 2]
-        in_(pins, 8)[H - 1]             # A in [7:4]
+        set(x, 2)
+        label("e")
+        wait(1, gpio, CLK)
+        wait(0, gpio, CLK)
+        jmp(x_dec, "e")
+        mov(isr, y)
+        in_(null, 1)[2 * H + S - L - 4]
         in_(pins, 8)                    # R1, R0
+        in_(null, 2)[D2]
+        push()
         wrap()
 
-    return fetch, watch
+    @rp2.asm_pio(in_shiftdir=rp2.PIO.SHIFT_LEFT)
+    def write():
+        # osr = all ones.  The cell for A is at (y << 11) | 0x400 | (byte << 2), byte = {A, PC[11:8]}.
+        wrap_target()
+        wait(1, irq, 5)                 # an STM is about to be given
+        mov(isr, y)
+        in_(osr, 1)
+        set(x, 2)
+        label("e")
+        wait(1, gpio, CLK)
+        wait(0, gpio, CLK)
+        jmp(x_dec, "e")
+        nop()[H + S - L - 3]
+        in_(pins, 8)                    # A (and PC[11:8])
+        in_(null, 2)
+        push()                          # where to copy from
+        mov(isr, y)
+        in_(null, 1)[H - 5]
+        in_(pins, 8)                    # R1, R0
+        in_(null, 2)
+        push()                          # where to copy to: this starts the copy
+        wrap()
+
+    @rp2.asm_pio(in_shiftdir=rp2.PIO.SHIFT_RIGHT, autopush=True, push_thresh=8)
+    def watch():
+        wrap_target()
+        set(x, 2)
+        label("e")
+        wait(1, gpio, CLK)
+        wait(0, gpio, CLK)
+        jmp(x_dec, "e")
+        nop()[H + S - L - 3]
+        in_(pins, 8)                    # A in [7:4]
+        wait(0, gpio, CLK)              # clk is still high: do not take it for the next word's first edge
+        wrap()
+
+    return fetch, read, write, watch
 
 
 class FastCpu:
-    def __init__(self, tt, half=6, late=3):
-        """The PIO runs on the system clock; the project's clock is that / (2 * half) within a word.
-        late (2..half-1): how many PIO cycles after a half-clock its byte is read (see _program)."""
-        assert 3 <= half <= 16 and 2 <= late < half
+    def __init__(self, tt, half=6, late=3, lat=3, wait=4, gap=4):
+        """The PIOs run on the system clock; the project's clock is that / (2 * half) within a word.
+        late: how many PIO cycles after a half-clock its byte is read (see _program).
+        lat, wait, gap: see _fast_programs (L, D2, G)."""
+        assert 5 <= half <= 8 and 2 <= late < half
         self.tt = tt
-        self.mem = bytearray(256)
         self.out = bytearray(11)
         self.inp = bytearray(15)
         self.traps = 0
+        self.running = False
         gc.collect()
-        self.buf = bytearray(65536)                 # 4096 entries of 8 bytes, at a multiple of 32768
+        self.buf = bytearray(65536)                 # the program table: 4096 entries of 8 bytes at a multiple of 32768
         addr = uctypes.addressof(self.buf)
         self.base = (addr + 0x7FFF) & ~0x7FFF
         self.table = memoryview(self.buf)[self.base - addr:self.base - addr + 32768]
+        self.mbuf = bytearray(4096)                 # at a multiple of 2048: 256 memory cells, then the 256 words to copy from
+        addr = uctypes.addressof(self.mbuf)
+        self.mbase = (addr + 0x7FF) & ~0x7FF
+        self.cells = memoryview(self.mbuf)[self.mbase - addr:self.mbase - addr + 2048]
+        for b in range(256):
+            v = 0xE0 | (b >> 4)
+            for k in range(4):
+                self.cells[1024 + 4 * b + k] = v
+        self.clear()
         self.rom = None
         self.latest = array("I", [0])
         import machine
-        rp2.PIO(1).gpio_base(Pin(16))
-        self.fetch, self.watch = _fetch_program(half, late)
         f = machine.freq()
-        self.sm = rp2.StateMachine(4, self.fetch, freq=f, out_base=Pin(UI_PIN), in_base=Pin(UO_PIN), sideset_base=Pin(CLK_PIN))
-        self.sw = rp2.StateMachine(5, self.watch, freq=f, in_base=Pin(UO_PIN))
-        self.da = rp2.DMA(); self.db = rp2.DMA(); self.dc = rp2.DMA()
+        rp2.PIO(1).gpio_base(Pin(16))
+        rp2.PIO(2).gpio_base(Pin(16))
+        self.progs = _fast_programs(half, late, lat, wait, gap)
+        self.sm = rp2.StateMachine(4, self.progs[0], freq=f, out_base=Pin(UI_PIN), in_base=Pin(UO_PIN), sideset_base=Pin(CLK_PIN))
+        self.sr = rp2.StateMachine(8, self.progs[1], freq=f, in_base=Pin(UO_PIN))
+        self.sw = rp2.StateMachine(9, self.progs[2], freq=f, in_base=Pin(UO_PIN))
+        self.sa = rp2.StateMachine(10, self.progs[3], freq=f, in_base=Pin(UO_PIN))
+        self.d = [rp2.DMA() for _ in range(7)]      # a b c d x e f
         rp2.PIO(1).irq(self._trap, trigger=rp2.PIO.IRQ_SM0)
 
+    # the memory, as the program sees it
+    def clear(self):
+        c = self.cells
+        for i in range(1024):
+            c[i] = 0xE0
+
+    def peek(self, i):
+        return self.cells[4 * i] & 15
+
+    def poke(self, i, v):
+        for k in range(4):
+            self.cells[4 * i + k] = 0xE0 | (v & 15)
+
+    def memory(self):
+        return bytes(self.cells[4 * i] & 15 for i in range(256))
+
     def load(self, rom_path):
-        """The table: for every address, is it the host's (1 or 0), and the four ui_in bytes of its word."""
+        """The program table: for every address, the kind of instruction and the four ui_in bytes of its word."""
         with open(rom_path, "rb") as f:
             rom = f.read()
         self.rom = rom
         n = len(rom) // 2; t = self.table; operand = False
         for pc in range(4096):
             w = (rom[2 * pc] | (rom[2 * pc + 1] << 8)) if pc < n else 0xA0 | (pc & 15)
-            flag = 0
+            kind = PLAIN
             if operand:
                 u = (w & 7) | ((w >> 3 & 7) << 8) | ((w >> 6 & 7) << 16) | ((w >> 9 & 7) << 24); operand = False
             else:
                 w &= 0xFF; u = w * 0x01010101; operand = w >> 4 == 0xF
-                flag = 1 if (w >> 4 == 0xE or (w >> 4 == 9 and w & 15 >= 4)) else 0
+                if w == 0xEF: kind = LDM
+                elif w == 0x9F: kind = STM
+                elif w >> 4 == 0xE or (w >> 4 == 9 and w & 15 >= 4): kind = TRAP
             i = pc * 8
-            t[i] = flag; t[i + 1] = 0; t[i + 2] = 0; t[i + 3] = 0
+            t[i] = kind; t[i + 1] = 0; t[i + 2] = 0; t[i + 3] = 0
             t[i + 4] = u & 0xFF; t[i + 5] = u >> 8 & 0xFF; t[i + 6] = u >> 16 & 0xFF; t[i + 7] = u >> 24 & 0xFF
 
     def _pc(self):
-        return ((mem32[DMA + self.db.channel * 0x40] - 1 - self.base) >> 3) & 0xFFF
-
-    def _state(self):
-        s = self.latest[0]
-        return (s >> 20) & 15, (s >> 24) & 0xFF      # A, {R1, R0}
+        # channel b's read address is the entry's, or 4 or 8 past it while and after it is fetched
+        reg = DMA + self.d[1].channel * 0x40
+        m = mem32[reg]
+        if m == self.base:
+            return 0                                # nothing has been fetched
+        for _ in range(3):
+            v = mem32[reg]
+            if v > m:
+                m = v
+        return ((m - 1 - self.base) >> 3) & 0xFFF
 
     def _trap(self, pio):
-        # an instruction of the host's is waiting to be given: IN, LDM, OUT or STM
+        # IN or OUT is waiting to be given
         self.traps += 1
-        rom = self.rom; pc = self._pc(); a, r = self._state()
-        w = rom[2 * pc]; n = w & 15
+        pc = self._pc()
+        if not self.running or self.table[8 * pc] != TRAP:
+            return                                  # left over from a run that has been stopped
+        w = self.rom[2 * pc]; n = w & 15
         if w >> 4 == 0xE:
-            w = 0xE0 | ((self.mem[r] if n == 15 else self.inp[n]) & 15)
-        elif n == 15:
-            self.mem[r] = a
+            w = 0xE0 | (self.inp[n] & 15)
         else:
-            self.out[n - 4] = a
+            self.out[n - 4] = self.latest[0] >> 28
         self.sm.put(w * 0x01010101)
 
     def start(self):
@@ -337,28 +453,51 @@ class FastCpu:
         self.stop()
         self.tt.reset_project(True)
         self.traps = 0; self.latest[0] = 0
-        b = DMA + self.db.channel * 0x40
-        self.db.config(read=self.base, write=PIO1 + 0x10, count=2, trigger=False,
-                       ctrl=self.db.pack_ctrl(size=2, inc_read=True, inc_write=False, treq_sel=DREQ_PIO1_TX0, chain_to=self.db.channel))
-        self.da.config(read=PIO1 + 0x20, write=b + 0x3C, count=ENDLESS, trigger=True,
-                       ctrl=self.da.pack_ctrl(size=2, inc_read=False, inc_write=False, treq_sel=DREQ_PIO1_RX0, chain_to=self.da.channel))
-        self.dc.config(read=PIO1 + 0x24, write=uctypes.addressof(self.latest), count=ENDLESS, trigger=True,
-                       ctrl=self.dc.pack_ctrl(size=2, inc_read=False, inc_write=False, treq_sel=DREQ_PIO1_RX0 + 1, chain_to=self.dc.channel))
-        self.sm.restart(); self.sw.restart()
-        self.sm.put(self.base >> 15); self.sm.exec("pull()"); self.sm.exec("out(y, 32)")
+        a, b, c, d, x, e, f = self.d
+        reg = lambda ch: DMA + ch.channel * 0x40
+        ctl = lambda ch, **k: ch.pack_ctrl(size=2, chain_to=k.pop("chain", ch).channel, **k)
+        b.config(read=self.base, write=PIO1 + 0x10, count=2, trigger=False, ctrl=ctl(b, inc_read=True, inc_write=False, treq_sel=DREQ_PIO1_TX0))
+        a.config(read=PIO1 + 0x20, write=reg(b) + 0x3C, count=ENDLESS, trigger=True, ctrl=ctl(a, inc_read=False, inc_write=False, treq_sel=DREQ_PIO1_RX0))
+        d.config(read=self.mbase, write=PIO1 + 0x10, count=1, trigger=False, ctrl=ctl(d, inc_read=False, inc_write=False, treq_sel=DREQ_PIO1_TX0))
+        c.config(read=PIO2 + 0x20, write=reg(d) + 0x3C, count=ENDLESS, trigger=True, ctrl=ctl(c, inc_read=False, inc_write=False, treq_sel=DREQ_PIO2_RX0))
+        e.config(read=self.mbase + 1024, write=self.mbase, count=1, trigger=False, ctrl=ctl(e, inc_read=False, inc_write=False, treq_sel=0x3F, chain=x))
+        x.config(read=PIO2 + 0x24, write=reg(e) + 0x28, count=2, trigger=True, ctrl=ctl(x, inc_read=False, inc_write=True, ring_size=3, ring_sel=True, treq_sel=DREQ_PIO2_RX0 + 1))
+        f.config(read=PIO2 + 0x28, write=uctypes.addressof(self.latest), count=ENDLESS, trigger=True, ctrl=ctl(f, inc_read=False, inc_write=False, treq_sel=DREQ_PIO2_RX0 + 2))
+        for s in (self.sm, self.sr, self.sw, self.sa):
+            s.restart()
+        self.sm.exec("nop().side(0)")               # clk low, wherever the last run was stopped: the others count its edges
+        # fetch pulls by itself, and then a pull() does nothing while its shift register counts as full,
+        # which it may or may not after the last run: fill it, empty it, and let the out do the pulling
+        self.sm.exec("pull(noblock)"); self.sm.exec("out(null, 32)")
+        self.sm.put(self.base >> 15); self.sm.exec("out(y, 32)")
+        for s in (self.sr, self.sw):
+            s.put(self.mbase >> 11); s.exec("pull()"); s.exec("out(y, 32)")
+        self.sw.put(0xFFFFFFFF); self.sw.exec("pull()")
+        self.sm.put(0xE0E0E0E0)                     # the memory cell the first instruction will not use
         self.tt.reset_project(False)
-        self.sw.active(1)
+        mem32[PIO1 + 0x30] = 0xFF
+        self.running = True
+        self.sr.active(1); self.sw.active(1); self.sa.active(1)
         self.sm.active(1)
 
     def stop(self):
-        self.sm.active(0); self.sw.active(0)
-        for d in (self.da, self.db, self.dc):
-            d.active(0)
-        mem32[DMA + 0x464] = (1 << self.da.channel) | (1 << self.db.channel) | (1 << self.dc.channel)   # CHAN_ABORT
-        while self.sm.rx_fifo():
-            self.sm.get()
-        while self.sw.rx_fifo():
-            self.sw.get()
+        self.running = False
+        for s in (self.sm, self.sr, self.sw, self.sa):
+            s.active(0)
+        m = 0
+        for ch in self.d:
+            ch.active(0); m |= 1 << ch.channel
+        mem32[DMA + 0x464] = m                      # CHAN_ABORT
+        while mem32[DMA + 0x464] & m:               # ... which takes a moment
+            pass
+        for ch in self.d:
+            mem32[DMA + ch.channel * 0x40 + 0x10] = 0x60000000      # and no bus error left from an earlier run (it stops a channel)
+        for s in (self.sm, self.sr, self.sw, self.sa):
+            while s.rx_fifo():
+                s.get()
+        for _ in range(10):                         # and what was on its way in to fetch: each of these
+            self.sm.exec("out(null, 32)")           # empties its shift register or, if empty, takes a word
+        mem32[PIO2 + 0x30] = 0xFF                   # no flag left raised
 
     def halted(self):
         """Is it sitting on a branch to itself?"""
@@ -367,28 +506,30 @@ class FastCpu:
         return w >> 4 == 0xA and w & 15 == pc & 15
 
     def run(self, timeout_ms=10000):
-        """From reset until it halts.  Returns the microseconds that took (to about a millisecond), or -1."""
+        """From reset until it halts.  Returns the microseconds that took (to about 0.1 ms), or -1."""
         self.start()
-        t0 = time.ticks_us(); seen = 0; us = -1
+        t0 = time.ticks_us(); seen = 0; us = -1; halted = self.halted
         while time.ticks_diff(time.ticks_us(), t0) < timeout_ms * 1000:
-            if self.halted():
+            if halted():
                 seen += 1
                 if seen == 1:
                     us = time.ticks_diff(time.ticks_us(), t0)
-                if seen >= 3:
+                if seen >= 4:
                     break
             else:
                 seen = 0; us = -1
-            time.sleep_ms(1)
         time.sleep_ms(2)
-        self.pc = self._pc(); self.a, self.r = self._state()
+        self.pc = self._pc()
+        self.a = self.latest[0] >> 28
+        self.r = ((mem32[DMA + self.d[3].channel * 0x40] - self.mbase) >> 2) & 0xFF
         self.stop()
-        return us if seen >= 3 else -1
+        return us if seen >= 4 else -1
 
     def close(self):
         self.stop()
         rp2.PIO(1).irq(None)
-        for d in (self.da, self.db, self.dc):
-            d.close()
-        rp2.PIO(1).remove_program(self.fetch)
-        rp2.PIO(1).remove_program(self.watch)
+        for ch in self.d:
+            ch.close()
+        rp2.PIO(1).remove_program(self.progs[0])
+        for p in self.progs[1:]:
+            rp2.PIO(2).remove_program(p)

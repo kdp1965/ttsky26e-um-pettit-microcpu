@@ -34,7 +34,7 @@ quarter of a 1x1 tile, with only `clk`, `rst_n`, `ui_in` and `uo_out`). The top 
 | `tools/microcpu.py` | Assembler, reference model and host: `python3 tools/microcpu.py test/mem.asm -r 600` |
 | `test/` | cocotb bench: random words, `fib.asm` and `mem.asm` against the model (`make -B`, or `make -B GATES=yes` on the hardened netlist) |
 | `fpga/` | The design on the Tiny Tapeout FPGA breakout: `make`, `make upload` |
-| `host/` | `microcpu_host.py`: the host in MicroPython for the demo board's RP2. `Cpu` gives a word at a time through one PIO state machine (about 560,000 words a second with its compiled loop); `FastCpu` has the PIO and two DMA channels fetch the program from a table with no processor in the loop (about 1.7 million), and only IN, LDM, OUT and STM reach Python. `fpga_test.py` runs the random test and the programs on the board against the model |
+| `host/` | `microcpu_host.py`: the host in MicroPython for the demo board's RP2. `Cpu` gives a word at a time through one PIO state machine (about 560,000 words a second with its compiled loop). `FastCpu` takes the processor out of the loop: PIO state machines and DMA channels fetch the program from a table and serve LDM and STM from another (1.3 to 1.7 million words a second); only IN and OUT reach Python. `fpga_test.py` runs the random test and the programs on the board against the model |
 | `harden/` | Local LibreLane harden: `make harden TAG=r1`, then `make promote RUN=runs/r1` |
 | `local_build/` | The hardened GDS, LEF and netlist that the `gds` workflow publishes and prechecks |
 

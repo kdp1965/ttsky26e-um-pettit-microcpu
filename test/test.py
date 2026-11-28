@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The bench is the host.  For every word (four clocks) it presents the
 instruction, or a JMP's address three bits a clock, and reads from uo_out what
-the chip shows a host: PC[11:8] and A on the last clock, then {R1, R0}, then
-PC[7:0].  All are checked against tools/microcpu.py.
+the chip shows a host: the flags, then PC[11:8] and A, on the last clock, then
+{R1, R0}, then PC[7:0].  All are checked against tools/microcpu.py.
 
   - random words (STEPS from the environment, default 30000), with a reset
     now and then;
@@ -50,6 +50,9 @@ async def word(dut, m, w, what, check=True):
                 "%s after %03x: A %x PC[11:8] %x, model %x %x" % (what, w, v >> 4, v & 15, m.a, m.pc >> 8)
         dut.clk.value = 1
         await Timer(HALF, unit="ns")
+        if ph == 2 and check:   # phase 3, clk high: the flags
+            f = int(dut.uo_out.value) >> 4 & 3
+            assert f == (m.z << 1) | m.c, "%s after %03x: Z C = %d %d, model %d %d" % (what, w, f >> 1, f & 1, m.z, m.c)
         if ph == 3:
             port = int(dut.uo_out.value) if check else m.port
             assert port == m.port, "%s after %03x: {R1, R0} %02x, model %02x" % (what, w, port, m.port)
@@ -89,7 +92,7 @@ async def test_random(dut):
             await reset(dut)
             m.reset()
     assert len(seen) == 256, "only %d of 256 instructions were tried" % len(seen)
-    dut._log.info("%d random words, all 256 instructions, %d jumps taken and %d not: PC, A and {R1, R0} equal to the model", steps, jumps[1], jumps[0])
+    dut._log.info("%d random words, all 256 instructions, %d jumps taken and %d not: PC, flags, A and {R1, R0} equal to the model", steps, jumps[1], jumps[0])
 
 
 @cocotb.test()
@@ -100,7 +103,7 @@ async def test_fibonacci(dut):
     m = Model()
     for i in range(3000):
         pc = m.pc
-        await word(dut, m, rom[pc], "fib word %d" % i, check=i >= 6)   # by then it has set A, R0 and R1
+        await word(dut, m, rom[pc], "fib word %d" % i, check=i >= 10)   # by then it has set the registers and both flags
         if m.pc == pc:
             break
     else:
@@ -119,7 +122,7 @@ async def test_memory(dut):
     for i in range(3000):
         pc, pend = m.pc, m.pend
         ui = host.present(pc, pend, m.port)
-        a, port = await word(dut, m, ui, "mem word %d" % i, check=i >= 5)
+        a, port = await word(dut, m, ui, "mem word %d" % i, check=i >= 8)   # by then it has set A, R0, R1 and both flags (ADI)
         host.took(ui, pend, a, port)
         if m.pc == pc:
             break

@@ -23,12 +23,14 @@ so a program sets the ones it uses.
 
 ### What the host sees
 
-`uo_out` shows different things through an instruction. The three that matter come one after
-another around the end of each instruction:
+`uo_out` shows different things through an instruction. The four that matter come one after
+another around the end of each instruction, and together they are the whole state of the
+CPU except R2 and R3:
 
 | When                                  | `uo_out`                                            |
 |---------------------------------------|-----------------------------------------------------|
-| Phase 3 (the last clock), `clk` low   | `[3:0]` = PC[11:8] of the next instruction, `[7:4]` = A as it will be after this one |
+| Phase 3 (the last clock), `clk` high  | `[4]` = C and `[5]` = Z as they will be after this instruction |
+| Phase 3, `clk` low                    | `[3:0]` = PC[11:8] of the next instruction, `[7:4]` = A as it will be after this one |
 | Phase 0, `clk` high                   | R1 in `[7:4]`, R0 in `[3:0]`                        |
 | Phase 0, `clk` low                    | PC[7:0]                                             |
 
@@ -111,7 +113,8 @@ Reset the chip with `clk` low. Then, for each word of the program:
 2. Look up the word at that address. For an instruction, put its 8 bits on `ui_in` and give
    four clocks. For the address after a `JMP`, give four clocks with bits 2:0, 5:3, 8:6 and
    11:9 on `ui_in[2:0]` in turn.
-3. Before the fourth rising edge, read the next PC[11:8] and A from `uo_out`.
+3. After the third rising edge, while `clk` is high, the flags can be read from `uo_out`.
+   Then, with `clk` low before the fourth rising edge, read the next PC[11:8] and A.
 4. After the fourth rising edge, while `clk` is high, read R1 and R0 from `uo_out`.
 5. If the instruction was `OUT p` or `STM`, act on it with the A, R1 and R0 just read.
 
@@ -120,8 +123,10 @@ For `IN p` or `LDM` in step 2, replace the low four bits of the instruction with
 `test/fib.asm` computes the 8-bit Fibonacci numbers in R1:R0 and halts with 233.
 `test/mem.asm` fills 32 nibbles of memory, reads them back, and puts their sum on output
 ports 0 and 1. The cocotb bench in `test/` is such a host: it runs both programs and 30000
-random words, and checks the PC, A, R1 and R0 against the reference model after every word.
-`tools/microcpu.py` has the same host as a Python class.
+random words, and checks the PC, the flags, A, R1 and R0 against the reference model after every word.
+`tools/microcpu.py` has the same host as a Python class. `host/microcpu_host.py` is the host for
+the demo board's RP2 in MicroPython, with the four clocks of a word done by one PIO state
+machine; `host/fpga_test.py` runs the same tests with it on the FPGA breakout or the chip.
 
 ## External hardware
 

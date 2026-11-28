@@ -50,6 +50,7 @@
  * address word is consumed whether or not the jump is taken.
  *
  * uo_out, for the host (phase 3 is the last clock of an instruction):
+ *   phase 3, clk high   [4] = C and [5] = Z as they will be after this instruction
  *   phase 3, clk low    [3:0] = PC[11:8] of the next instruction, [7:4] = A as
  *                       it will be after this one
  *   phase 0, clk high   {R1, R0}
@@ -170,6 +171,7 @@ module tt_um_pettit_microcpu (
   end
 
   wire [7:0] low = last ? {a_next, ins, pc[11]} : pc[7:0];
-  assign uo_out = clk ? {r1, r0} : low;
+  wire [7:0] high = last ? {r1[3:2], z_next, c_next, r0} : {r1, r0};
+  assign uo_out = clk ? high : low;
 
 endmodule

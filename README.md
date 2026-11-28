@@ -33,6 +33,8 @@ quarter of a 1x1 tile, with only `clk`, `rst_n`, `ui_in` and `uo_out`). The top 
 | `src/tt_um_pettit_microcpu.v` | The CPU |
 | `tools/microcpu.py` | Assembler, reference model and host: `python3 tools/microcpu.py test/mem.asm -r 600` |
 | `test/` | cocotb bench: random words, `fib.asm` and `mem.asm` against the model (`make -B`, or `make -B GATES=yes` on the hardened netlist) |
+| `fpga/` | The design on the Tiny Tapeout FPGA breakout: `make`, `make upload` |
+| `host/` | `microcpu_host.py`: the host in MicroPython for the demo board's RP2 (one PIO state machine does a word of the protocol). `fpga_test.py`: runs the random test and both programs on the board against the model |
 | `harden/` | Local LibreLane harden: `make harden TAG=r1`, then `make promote RUN=runs/r1` |
 | `local_build/` | The hardened GDS, LEF and netlist that the `gds` workflow publishes and prechecks |
 

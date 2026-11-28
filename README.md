@@ -7,6 +7,7 @@ quarter of a 1x1 tile, with only `clk`, `rst_n`, `ui_in` and `uo_out`). The top 
 `tt_um_pettit_microcpu`.
 
 - [Read the documentation for the project](docs/info.md): the instruction set and the host's side of the bus.
+- [MicroCPU IDE](https://kdp1965.github.io/microcpu-ide/): write, run and debug programs in the browser, in a simulator or on a Tiny Tapeout demo board over Web Serial ([repository](https://github.com/kdp1965/microcpu-ide)).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/block_diagram_dark.png">

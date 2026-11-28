@@ -6,8 +6,8 @@
     microcpu.py prog.asm            assemble and list
     microcpu.py prog.asm -r 200     ... and run 200 words, printing R1:R0 and the output ports when they change
 
-Source: one instruction a line, `label:`, `; comment`.  Operands are numbers
-(0x.., 0b.., decimal), R0..R3, or a label.
+Source: one instruction a line, `label:`, `; comment`, `NAME = number` for a
+constant.  Operands are numbers (0x.., 0b.., decimal), R0..R3, a label or a constant.
 
   - BR BZ BNZ BC label: the label must be in the same 16-word page.
     `.page` pads with HALT to the next page.  HALT is a branch to itself.
@@ -43,6 +43,8 @@ def assemble(text):
             m = re.match(r"(\w+):\s*(.*)", s)
             if not m: break
             labels[m.group(1)] = pc; s = m.group(2)
+        m = re.fullmatch(r"(\w+)\s*=\s*(\S+)", s)
+        if m: labels[m.group(1)] = int(m.group(2), 0); continue       # NAME = number: a constant
         if s == ".page":
             while pc % 16: lines.append((pc, "HALT")); pc += 1
             continue

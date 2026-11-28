@@ -19,7 +19,7 @@ clocks, and returns the four things the chip shows a host, low byte first:
     tt.shuttle.tt_um_pettit_microcpu.enable()
     tt.clock_project_stop(); tt.mode = RPMode.ASIC_RP_CONTROL
     import microcpu_host
-    cpu = microcpu_host.Cpu(tt)
+    cpu = microcpu_host.Cpu(tt)                 # a 500 kHz clock; Cpu(tt, freq, half, late) for others
     print(cpu.run("/fib.rom"))
 """
 import rp2
@@ -30,32 +30,70 @@ UI_PIN = 17
 UO_PIN = 33
 
 
-@rp2.asm_pio(out_init=(rp2.PIO.OUT_LOW,) * 8, sideset_init=rp2.PIO.OUT_LOW,
-             out_shiftdir=rp2.PIO.SHIFT_RIGHT, in_shiftdir=rp2.PIO.SHIFT_RIGHT,
-             autopull=True, pull_thresh=32, autopush=True, push_thresh=32)
-def _word():
-    wrap_target()
-    out(pins, 8).side(0)        # phase 0: the instruction.  It waits here, clk low, for the next word
-    nop().side(1)
-    out(pins, 8).side(0)        # phase 1
-    nop().side(1)
-    out(pins, 8).side(0)        # phase 2
-    nop().side(1)               # the third edge: phase 3
-    in_(pins, 8).side(1)        # the flags
-    out(pins, 8).side(0)        # phase 3
-    in_(pins, 8).side(0)        # A and PC[11:8]
-    nop().side(1)               # the fourth edge: the instruction is done
-    in_(pins, 8).side(1)        # R1, R0
-    nop().side(0)
-    in_(pins, 8).side(0)        # PC[7:0]
-    wrap()
+def _program(half, late):
+    """The PIO program for a half-clock of `half` PIO cycles (2..16).
+
+    Each of the first three bytes is on the pins for only half a clock, and the way from this
+    chip to the project and back takes time (pads, the Tiny Tapeout mux or the FPGA, and the
+    PIO's input synchronizer).  late = 0 reads a byte in the last cycle of its half-clock,
+    which is right when a half-clock is much longer than that round trip.  late = 1..half-1
+    reads it that many cycles after the half-clock has ended: the pins still show it then,
+    for as long as the round trip takes, so the clock can be faster than the round trip.
+    The last byte, PC[7:0], stays until the next word and is read when it has settled."""
+    H = half
+    S = late
+
+    @rp2.asm_pio(out_init=(rp2.PIO.OUT_LOW,) * 8, sideset_init=rp2.PIO.OUT_LOW,
+                 out_shiftdir=rp2.PIO.SHIFT_RIGHT, in_shiftdir=rp2.PIO.SHIFT_RIGHT,
+                 autopull=True, pull_thresh=32, autopush=True, push_thresh=32)
+    def early():
+        wrap_target()
+        out(pins, 8).side(0)[H - 1]     # phase 0: the instruction.  It waits here, clk low, for the next word
+        nop().side(1)[H - 1]
+        out(pins, 8).side(0)[H - 1]     # phase 1
+        nop().side(1)[H - 1]
+        out(pins, 8).side(0)[H - 1]     # phase 2
+        nop().side(1)[H - 2]            # the third edge: phase 3
+        in_(pins, 8).side(1)            # the flags
+        out(pins, 8).side(0)[H - 2]     # phase 3
+        in_(pins, 8).side(0)            # A and PC[11:8]
+        nop().side(1)[H - 2]            # the fourth edge: the instruction is done
+        in_(pins, 8).side(1)            # R1, R0
+        nop().side(0)[H - 2]
+        in_(pins, 8).side(0)            # PC[7:0]
+        wrap()
+
+    @rp2.asm_pio(out_init=(rp2.PIO.OUT_LOW,) * 8, sideset_init=rp2.PIO.OUT_LOW,
+                 out_shiftdir=rp2.PIO.SHIFT_RIGHT, in_shiftdir=rp2.PIO.SHIFT_RIGHT,
+                 autopull=True, pull_thresh=32, autopush=True, push_thresh=32)
+    def delayed():
+        wrap_target()
+        out(pins, 8).side(0)[H - 1]     # phase 0
+        nop().side(1)[H - 1]
+        out(pins, 8).side(0)[H - 1]     # phase 1
+        nop().side(1)[H - 1]
+        out(pins, 8).side(0)[H - 1]     # phase 2
+        nop().side(1)[H - 1]            # the third edge: phase 3, clk high: the flags are on their way
+        out(pins, 8).side(0)[S - 1]     # phase 3, clk low
+        in_(pins, 8).side(0)[H - S - 1] # ... the flags arrive
+        nop().side(1)[S - 1]            # the fourth edge
+        in_(pins, 8).side(1)[H - S - 1] # ... A and PC[11:8]
+        nop().side(0)[S - 1]
+        in_(pins, 8).side(0)[H - S - 1] # ... R1, R0
+        nop().side(0)[H - 1]            # PC[7:0] has all the time it needs
+        in_(pins, 8).side(0)
+        wrap()
+
+    return delayed if late else early
 
 
 class Cpu:
-    def __init__(self, tt, freq=2_000_000, sm_id=4):
+    def __init__(self, tt, freq=2_000_000, half=2, late=0, sm_id=4):
+        """freq: of the PIO.  The project's clock is freq / (2 * half) while a word is given."""
+        assert 2 <= half <= 16 and 0 <= late < half
         self.tt = tt
         rp2.PIO(sm_id // 4).gpio_base(Pin(16))     # uo_out is above GPIO 31
-        self.sm = rp2.StateMachine(sm_id, _word, freq=freq, out_base=Pin(UI_PIN), in_base=Pin(UO_PIN), sideset_base=Pin(CLK_PIN))
+        self.sm = rp2.StateMachine(sm_id, _program(half, late), freq=freq, out_base=Pin(UI_PIN), in_base=Pin(UO_PIN), sideset_base=Pin(CLK_PIN))
         self.mem = bytearray(256)
         self.out = bytearray(11)
         self.inputs = lambda p: 0

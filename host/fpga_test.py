@@ -3,7 +3,7 @@
 """fpga_test.py - test tt_um_pettit_microcpu on the Tiny Tapeout FPGA breakout
 (or the chip) against the reference model, through the demo board's RP2.
 
-    python3 host/fpga_test.py [--port /dev/cu.usbmodemXXXX] [--words 20000] [--freq 2000000]
+    python3 host/fpga_test.py [--port /dev/cu.usbmodemXXXX] [--words 20000] [--freq 2000000 --half 2 --late 0]
 
 It needs mpremote, and the bitstream on the board (make -C fpga upload).  It
 copies host/microcpu_host.py and the test files to the board's flash, then:
@@ -12,6 +12,11 @@ copies host/microcpu_host.py and the test files to the board's flash, then:
     {R1, R0} and PC with tools/microcpu.py;
   - runs test/fib.asm and test/mem.asm with the board as the host (its
     memory, its ports) and compares where they end with the model's host.
+
+The defaults give a 500 kHz project clock.  For a fast one put the PIO on the
+system clock (--freq 0) and read late: on the FPGA breakout (TTDBv3, RP2350B
+at 133 MHz) the way to the FPGA and back is between 52 and 60 ns, and
+--half 6 --late 3 (an 11 MHz clock) and --half 5 --late 4 (13.3 MHz) pass.
 """
 import argparse
 import os
@@ -64,7 +69,10 @@ DemoboardDetect.probe(); tt = DemoBoard()
 tt.shuttle.tt_um_pettit_microcpu.enable()
 tt.clock_project_stop(); tt.mode = RPMode.ASIC_RP_CONTROL
 import microcpu_host
-cpu = microcpu_host.Cpu(tt, freq=%d)
+import machine
+freq = %d or machine.freq()
+cpu = microcpu_host.Cpu(tt, freq=freq, half=%d, late=%d)
+print("RESULT clock", machine.freq(), freq, freq // (2 * %d))
 t = time.ticks_ms(); r = cpu.stream("/mc_stim.bin", "/mc_exp.bin"); t = time.ticks_diff(time.ticks_ms(), t)
 print("RESULT stream", r[0], r[1], t, r[2])
 for name in %r:
@@ -77,7 +85,8 @@ for name in %r:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default="auto"); ap.add_argument("--words", type=int, default=20000); ap.add_argument("--freq", type=int, default=2000000)
+    ap.add_argument("--port", default="auto"); ap.add_argument("--words", type=int, default=20000); ap.add_argument("--freq", type=int, default=2000000, help="of the PIO; 0: the RP2's system clock")
+    ap.add_argument("--half", type=int, default=2, help="PIO cycles in half a project clock"); ap.add_argument("--late", type=int, default=0, help="read the pins this many PIO cycles after the half-clock")
     a = ap.parse_args()
     progs = ["fib", "mem"]; d = tempfile.mkdtemp(); mp = ["mpremote", "connect", a.port]
     stim, exp = random_stream(a.words)
@@ -92,14 +101,17 @@ def main():
         open(os.path.join(d, name), "wb").write(data); cmd += ["cp", os.path.join(d, name), ":/" + name, "+"]
     cmd += ["cp", os.path.join(HERE, "microcpu_host.py"), ":/microcpu_host.py"]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-    script = os.path.join(d, "board.py"); open(script, "w").write(BOARD % (a.freq, progs))
+    script = os.path.join(d, "board.py"); open(script, "w").write(BOARD % (a.freq, a.half, a.late, a.half, progs))
     out = subprocess.run(mp + ["run", script], capture_output=True, text=True)
     res = [l.split(None, 2) for l in out.stdout.splitlines() if l.startswith("RESULT")]
     if not res:
         print(out.stdout[-2000:], out.stderr[-2000:]); sys.exit("no result from the board")
     ok = True
     for _, kind, rest in res:
-        if kind == "stream":
+        if kind == "clock":
+            sysf, piof, clkf = rest.split()
+            print("PIO at %.3f MHz (system clock %.0f MHz), project clock %.3f MHz, half = %d, late = %d" % (int(piof) / 1e6, int(sysf) / 1e6, int(clkf) / 1e6, a.half, a.late))
+        elif kind == "stream":
             n, bad, ms, first = rest.split(None, 3)
             print("random words: %s sent, %s differ from the model, %.1f s (%.0f words/s)" % (n, bad, int(ms) / 1000, int(n) * 1000 / max(int(ms), 1)))
             if int(bad): ok = False; print("  first (word, read, expected, mask):", first)

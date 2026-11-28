@@ -29,7 +29,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
-from microcpu import Host, Model, assemble  # noqa: E402
+from microcpu import Model, assemble, run as model_run  # noqa: E402
 
 INIT = "LDI 0\n ST R0\n ST R1\n ST R2\n ST R3\n ADI 0"
 
@@ -46,20 +46,16 @@ def random_stream(words, seed=1):
         if i < len(init): w = init[i]
         elif operand: w = rng.randrange(4096)
         else: w = rng.randrange(256) if rng.random() < 0.5 else rng.randrange(0xA0)
+        old = list(m.r)
         m.step(w)
-        v = (m.z << 5) | (m.c << 4) | (((m.a << 4) | (m.pc >> 8)) << 8) | (m.port << 16) | ((m.pc & 0xFF) << 24)
-        mask = 0xFFFFFF30 if i >= len(init) else 0xFF000F00       # before the registers are set: the PC only
-        stim += pack(w, operand).to_bytes(4, "little"); exp += v.to_bytes(4, "little") + mask.to_bytes(4, "little")
+        # {R3, R2} as before the instruction, but bit 0 of one it writes is already the new bit
+        wr = -1 if operand or (w >> 4) != 8 or not (w & 0xC) else w & 3
+        r32 = [(old[k] & 0xE) | (m.r[k] & 1) if k == wr else old[k] for k in (2, 3)]
+        v = (r32[1] << 4) | r32[0] | (((m.z << 5) | (m.c << 4)) << 8) | (((m.a << 4) | (m.pc >> 8)) << 16) | (m.port << 24)
+        mask = 0xFFFF30FF if i >= len(init) else 0x000F0000       # before the registers are set: the PC only
+        stim += pack(w, operand).to_bytes(4, "little")
+        exp += v.to_bytes(4, "little") + mask.to_bytes(4, "little") + ((m.pc & 0xFF) << 24).to_bytes(4, "little") + (0xFF000000).to_bytes(4, "little")
     return stim, exp
-
-
-def model_run(rom, limit=10000000):
-    m = Model(); h = Host(rom)
-    for count in range(1, limit + 1):
-        pc, pend = m.pc, m.pend
-        ui = h.present(pc, pend, m.port); m.step(ui); h.took(ui, pend, m.a, m.port)
-        if not pend and m.pc == pc: break
-    return count, m, h
 
 
 BOARD = '''
@@ -79,17 +75,17 @@ t = time.ticks_ms(); r = cpu.stream("/mc_stim.bin", "/mc_exp.bin"); t = time.tic
 print("RESULT stream", r[0], r[1], t, r[2])
 for name in %r:
     for i in range(256): cpu.mem[i] = 0
-    for i in range(11): cpu.out[i] = 0
+    for i in range(10): cpu.out[i] = 0
     t = time.ticks_ms(); n = cpu.run("/mc_" + name + ".rom"); t = time.ticks_diff(time.ticks_ms(), t)
     print("RESULT run", name, n, cpu.pc, cpu.r, cpu.a, cpu.flags, bytes(cpu.out).hex(), bytes(cpu.mem).hex(), t)
 cpu.close()
 fast = microcpu_host.FastCpu(tt, half=%d, late=%d, lat=%d, wait=%d, gap=%d)
 for name in %r:
     fast.clear()
-    for i in range(11): fast.out[i] = 0
+    for i in range(10): fast.out[i] = 0
     fast.load("/mc_" + name + ".rom")
     us = fast.run()
-    print("RESULT fast", name, us, fast.pc, fast.r, fast.a, fast.traps, bytes(fast.out).hex(), fast.memory().hex())
+    print("RESULT fast", name, us, fast.pc, fast.r, fast.a, fast.traps, bytes(fast.out).hex(), fast.memory().hex(), fast.unsupported)
 fast.close()
 '''
 
@@ -101,7 +97,7 @@ def main():
     ap.add_argument("--fhalf", type=int, default=6, help="FastCpu: PIO (system clock) cycles in half a project clock"); ap.add_argument("--flate", type=int, default=3)
     ap.add_argument("--flat", type=int, default=3); ap.add_argument("--fwait", type=int, default=4); ap.add_argument("--fgap", type=int, default=4)
     a = ap.parse_args()
-    progs = ["fib", "mem", "memrw", "count"]; d = tempfile.mkdtemp(); mp = ["mpremote", "connect", a.port]
+    progs = ["fib", "mem", "memrw", "call", "sub", "count"]; d = tempfile.mkdtemp(); mp = ["mpremote", "connect", a.port]
     stim, exp = random_stream(a.words)
     files = {"mc_stim.bin": stim, "mc_exp.bin": exp}
     want = {}
@@ -130,8 +126,10 @@ def main():
             print("random words: %s sent, %s differ from the model, %.1f s (%.0f words/s)" % (n, bad, int(ms) / 1000, int(n) * 1000 / max(int(ms), 1)))
             if int(bad): ok = False; print("  first (word, read, expected, mask):", first)
         elif kind == "fast":
-            name, us, pc, r, acc, traps, outs, mem = rest.split()
+            name, us, pc, r, acc, traps, outs, mem, unsup = rest.split()
             count, m, h = want[name]
+            if int(unsup):
+                print("PIO + DMA  %s.asm: not run to the end: it uses STN, which FastCpu does not have" % name); continue
             got = (int(pc), int(r), int(acc), outs, mem)
             exp_ = (m.pc, m.port, m.a, bytes(h.out).hex(), bytes(h.mem).hex())
             same = got == exp_ and int(us) >= 0; ok &= same

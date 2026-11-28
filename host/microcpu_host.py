@@ -5,12 +5,13 @@ RP2350B: clk GPIO 16, ui_in GPIO 17..24, uo_out GPIO 33..40).
 
 One PIO state machine does a whole word of the protocol: it takes 32 bits (what
 to put on ui_in for each of the four clocks, low byte first), gives the four
-clocks, and returns the four things the chip shows a host, low byte first:
+clocks, and returns the five things the chip shows a host, as two words:
 
-    bits  7:0   phase 3, clk high   [5] = Z, [4] = C
-    bits 15:8   phase 3, clk low    A in [7:4], the next PC[11:8] in [3:0]
-    bits 23:16  phase 0, clk high   R1 in [7:4], R0 in [3:0]
-    bits 31:24  phase 0, clk low    the next PC[7:0]
+    first   bits  7:0   phase 1, clk high   R3 in [7:4], R2 in [3:0] (as before the instruction)
+            bits 15:8   phase 3, clk high   [5] = Z, [4] = C
+            bits 23:16  phase 3, clk low    A in [7:4], the next PC[11:8] in [3:0]
+            bits 31:24  phase 0, clk high   R1 in [7:4], R0 in [3:0]
+    second  bits 31:24  phase 0, clk low    the next PC[7:0]
 
     from ttboard.boot.demoboard_detect import DemoboardDetect
     from ttboard.demoboard import DemoBoard
@@ -26,7 +27,8 @@ clocks, and returns the four things the chip shows a host, low byte first:
 Cpu asks the RP2 for every word.  FastCpu does not: the PIO turns the program
 counter it reads into the address of a table entry and DMA channels fetch that
 entry into the PIO; LDM and STM are served the same way from a table that is
-the memory; only IN and OUT reach Python, through an interrupt.
+the memory; only IN, OUT, CALL, RET and JPX reach Python, through an interrupt.  (It has
+no STN: nothing in it reads {R3, R2}.)
 
     fast = microcpu_host.FastCpu(tt)            # an 11 MHz clock on a 133 MHz RP2350
     fast.load("/fib.rom")
@@ -65,7 +67,8 @@ def _program(half, late):
     def early():
         wrap_target()
         out(pins, 8).side(0)[H - 1]     # phase 0: the instruction.  It waits here, clk low, for the next word
-        nop().side(1)[H - 1]
+        nop().side(1)[H - 2]            # the first edge: phase 1
+        in_(pins, 8).side(1)            # R3, R2
         out(pins, 8).side(0)[H - 1]     # phase 1
         nop().side(1)[H - 1]
         out(pins, 8).side(0)[H - 1]     # phase 2
@@ -74,9 +77,10 @@ def _program(half, late):
         out(pins, 8).side(0)[H - 2]     # phase 3
         in_(pins, 8).side(0)            # A and PC[11:8]
         nop().side(1)[H - 2]            # the fourth edge: the instruction is done
-        in_(pins, 8).side(1)            # R1, R0
+        in_(pins, 8).side(1)            # R1, R0: the first word goes
         nop().side(0)[H - 2]
         in_(pins, 8).side(0)            # PC[7:0]
+        push().side(0)
         wrap()
 
     @rp2.asm_pio(out_init=(rp2.PIO.OUT_LOW,) * 8, sideset_init=rp2.PIO.OUT_LOW,
@@ -85,8 +89,9 @@ def _program(half, late):
     def delayed():
         wrap_target()
         out(pins, 8).side(0)[H - 1]     # phase 0
-        nop().side(1)[H - 1]
-        out(pins, 8).side(0)[H - 1]     # phase 1
+        nop().side(1)[H - 1]            # the first edge: phase 1, clk high: R3, R2 are on their way
+        out(pins, 8).side(0)[S - 1]     # phase 1, clk low
+        in_(pins, 8).side(0)[H - S - 1] # ... R3, R2 arrive
         nop().side(1)[H - 1]
         out(pins, 8).side(0)[H - 1]     # phase 2
         nop().side(1)[H - 1]            # the third edge: phase 3, clk high: the flags are on their way
@@ -95,9 +100,10 @@ def _program(half, late):
         nop().side(1)[S - 1]            # the fourth edge
         in_(pins, 8).side(1)[H - S - 1] # ... A and PC[11:8]
         nop().side(0)[S - 1]
-        in_(pins, 8).side(0)[H - S - 1] # ... R1, R0
+        in_(pins, 8).side(0)[H - S - 1] # ... R1, R0: the first word goes
         nop().side(0)[H - 1]            # PC[7:0] has all the time it needs
         in_(pins, 8).side(0)
+        push().side(0)
         wrap()
 
     return delayed if late else early
@@ -113,8 +119,9 @@ class Cpu:
         self.prog = _program(half, late)
         self.sm = rp2.StateMachine(sm_id, self.prog, freq=freq, out_base=Pin(UI_PIN), in_base=Pin(UO_PIN), sideset_base=Pin(CLK_PIN))
         self.mem = bytearray(256)
-        self.out = bytearray(11)
+        self.out = bytearray(10)
         self.inp = bytearray(15)                    # the input ports
+        self.stack = array("H", [0] * 64)           # CALL's return addresses
         self.reset()
 
     def reset(self):
@@ -128,26 +135,26 @@ class Cpu:
         self.pc = 0; self.pend = False; self.r = 0; self.a = 0; self.flags = 0
 
     def word(self, u):
-        """Four clocks with the 32 bits u on ui_in, a byte a clock; returns the 32 bits read."""
+        """Four clocks with the 32 bits u on ui_in, a byte a clock; returns the two words read."""
         self.sm.put(u)
-        return self.sm.get()
+        return self.sm.get(), self.sm.get()
 
     def stream(self, stim, expect):
-        """Files of 4-byte words to send, and of 8-byte (value, mask) pairs to compare with what comes back.
-        Returns (words, mismatches, the first few mismatches)."""
+        """Files of 4-byte words to send, and of 16 bytes a word to compare with what comes back: value and
+        mask for the first word read, value and mask for the second.  Returns (words, mismatches, the first few)."""
         bad = 0; first = []; n = 0
         with open(stim, "rb") as fs, open(expect, "rb") as fe:
             while True:
                 s = fs.read(4)
                 if len(s) < 4:
                     break
-                e = fe.read(8)
-                x = self.word(int.from_bytes(s, "little"))
-                v = int.from_bytes(e[:4], "little"); m = int.from_bytes(e[4:], "little")
-                if (x ^ v) & m:
+                e = fe.read(16)
+                x, y = self.word(int.from_bytes(s, "little"))
+                v = int.from_bytes(e[:4], "little"); m = int.from_bytes(e[4:8], "little")
+                if ((x ^ v) & m) or ((y ^ int.from_bytes(e[8:12], "little")) & int.from_bytes(e[12:], "little")):
                     bad += 1
                     if len(first) < 5:
-                        first.append((n, "%08x" % x, "%08x" % v, "%08x" % m))
+                        first.append((n, "%08x %02x" % (x, y >> 24), "%08x" % v, "%08x" % m))
                 n += 1
         return n, bad, first
 
@@ -158,7 +165,7 @@ class Cpu:
             rom = f.read()
         self.reset()
         st = array("I", [0, 0, 0, 0, 0])
-        _loop(rom, len(rom) // 2, self.mem, self.out, self.inp, limit, st)
+        _loop(rom, len(rom) // 2, self.mem, self.out, self.inp, self.stack, limit, st)
         self.pc, self.r, self.a, self.flags = st[0], st[1], st[2], st[3]
         return st[4]
 
@@ -168,11 +175,11 @@ class Cpu:
 
 
 @micropython.viper
-def _loop(rom, n: int, mem, out, inp, limit: int, st):
+def _loop(rom, n: int, mem, out, inp, stack, limit: int, st):
     """Cpu.run's loop, compiled: PIO1's state machine 0 through its registers."""
     txf = ptr32(0x50300010); rxf = ptr32(0x50300020); fstat = ptr32(0x50300004)
-    r16 = ptr16(rom); m = ptr8(mem); o = ptr8(out); ip = ptr8(inp); s = ptr32(st)
-    pc = 0; pend = 0; r = 0; ui = 0; a = 0; x = 0; count = 0; u = 0; w = 0
+    r16 = ptr16(rom); m = ptr8(mem); o = ptr8(out); ip = ptr8(inp); s = ptr32(st); sk = ptr16(stack)
+    pc = 0; pend = 0; r = 0; ui = 0; a = 0; x = 0; x2 = 0; count = 0; u = 0; w = 0; sp = 0
     while count < limit:
         count += 1
         if pc < n:
@@ -180,6 +187,10 @@ def _loop(rom, n: int, mem, out, inp, limit: int, st):
         else:
             w = 0xA0 | (pc & 15)
         if pend:
+            if ui == 0xF6:                          # RET
+                sp = (sp - 1) & 63; w = sk[sp]
+            elif ui == 0xF7:                        # JPX
+                w = (a << 8) | r
             u = (w & 7) | (((w >> 3) & 7) << 8) | (((w >> 6) & 7) << 16) | (((w >> 9) & 7) << 24)
         else:
             ui = w & 0xFF
@@ -188,13 +199,18 @@ def _loop(rom, n: int, mem, out, inp, limit: int, st):
                     ui = 0xE0 | (m[r] & 15)
                 else:
                     ui = 0xE0 | (ip[ui & 15] & 15)
+            elif ui == 0xF5:                        # CALL
+                sk[sp] = (pc + 2) & 0xFFF; sp = (sp + 1) & 63
             u = ui * 0x01010101
         txf[0] = u
         while fstat[0] & 0x100:
             pass
         x = rxf[0]
-        a = (x >> 12) & 15; r = (x >> 16) & 0xFF
-        npc = (((x >> 8) & 15) << 8) | ((x >> 24) & 0xFF)
+        while fstat[0] & 0x100:
+            pass
+        x2 = rxf[0]
+        a = (x >> 20) & 15; r = (x >> 24) & 0xFF
+        npc = (((x >> 16) & 15) << 8) | ((x2 >> 24) & 0xFF)
         halted = 0
         if pend:
             pend = 0
@@ -202,6 +218,8 @@ def _loop(rom, n: int, mem, out, inp, limit: int, st):
             if (ui >> 4) == 9 and (ui & 15) >= 4:
                 if (ui & 15) == 15:
                     m[r] = a
+                elif (ui & 15) == 14:
+                    m[x & 0xFF] = a                 # STN: {R3, R2}
                 else:
                     o[(ui & 15) - 4] = a
             if npc == pc:
@@ -211,7 +229,7 @@ def _loop(rom, n: int, mem, out, inp, limit: int, st):
         pc = npc
         if halted:
             break
-    s[0] = pc; s[1] = r; s[2] = a; s[3] = (x >> 4) & 3; s[4] = count
+    s[0] = pc; s[1] = r; s[2] = a; s[3] = (x >> 12) & 3; s[4] = count
 
 
 # ---------------------------------------------------------------------------
@@ -355,9 +373,11 @@ class FastCpu:
         lat, wait, gap: see _fast_programs (L, D2, G)."""
         assert 5 <= half <= 8 and 2 <= late < half
         self.tt = tt
-        self.out = bytearray(11)
+        self.out = bytearray(10)
         self.inp = bytearray(15)
+        self.stack = []                             # CALL's return addresses
         self.traps = 0
+        self.unsupported = 0
         self.running = False
         gc.collect()
         self.buf = bytearray(65536)                 # the program table: 4096 entries of 8 bytes at a multiple of 32768
@@ -408,19 +428,22 @@ class FastCpu:
         with open(rom_path, "rb") as f:
             rom = f.read()
         self.rom = rom
-        n = len(rom) // 2; t = self.table; operand = False
+        n = len(rom) // 2; t = self.table; operand = 0
         for pc in range(4096):
             w = (rom[2 * pc] | (rom[2 * pc + 1] << 8)) if pc < n else 0xA0 | (pc & 15)
-            kind = PLAIN
+            kind = PLAIN; which = 0
             if operand:
-                u = (w & 7) | ((w >> 3 & 7) << 8) | ((w >> 6 & 7) << 16) | ((w >> 9 & 7) << 24); operand = False
+                u = (w & 7) | ((w >> 3 & 7) << 8) | ((w >> 6 & 7) << 16) | ((w >> 9 & 7) << 24)
+                if 0xF5 <= operand <= 0xF7:                     # CALL, RET, JPX: Python gives the address
+                    kind = TRAP; which = operand - 0xF4
+                operand = 0
             else:
-                w &= 0xFF; u = w * 0x01010101; operand = w >> 4 == 0xF
+                w &= 0xFF; u = w * 0x01010101; operand = w if w >> 4 == 0xF else 0
                 if w == 0xEF: kind = LDM
                 elif w == 0x9F: kind = STM
                 elif w >> 4 == 0xE or (w >> 4 == 9 and w & 15 >= 4): kind = TRAP
             i = pc * 8
-            t[i] = kind; t[i + 1] = 0; t[i + 2] = 0; t[i + 3] = 0
+            t[i] = kind; t[i + 1] = which; t[i + 2] = 0; t[i + 3] = 0
             t[i + 4] = u & 0xFF; t[i + 5] = u >> 8 & 0xFF; t[i + 6] = u >> 16 & 0xFF; t[i + 7] = u >> 24 & 0xFF
 
     def _pc(self):
@@ -436,14 +459,26 @@ class FastCpu:
         return ((m - 1 - self.base) >> 3) & 0xFFF
 
     def _trap(self, pio):
-        # IN or OUT is waiting to be given
+        # IN or OUT is waiting to be given, or the address of a CALL, RET or JPX
         self.traps += 1
         pc = self._pc()
         if not self.running or self.table[8 * pc] != TRAP:
             return                                  # left over from a run that has been stopped
-        w = self.rom[2 * pc]; n = w & 15
+        rom = self.rom
+        w = rom[2 * pc]; n = w & 15; which = self.table[8 * pc + 1]
+        if which:
+            if which == 1:                          # CALL: remember where to come back to
+                self.stack.append((pc + 1) & 0xFFF); w |= rom[2 * pc + 1] << 8
+            elif which == 2:                        # RET
+                w = self.stack.pop() if self.stack else 0
+            else:                                   # JPX: {A, R1, R0}
+                w = ((self.latest[0] >> 28) << 8) | (((mem32[DMA + self.d[3].channel * 0x40] - self.mbase) >> 2) & 0xFF)
+            self.sm.put((w & 7) | ((w >> 3 & 7) << 8) | ((w >> 6 & 7) << 16) | ((w >> 9 & 7) << 24))
+            return
         if w >> 4 == 0xE:
             w = 0xE0 | (self.inp[n] & 15)
+        elif n == 14:
+            self.unsupported += 1                   # STN: nothing here reads {R3, R2}
         else:
             self.out[n - 4] = self.latest[0] >> 28
         self.sm.put(w * 0x01010101)
@@ -452,7 +487,7 @@ class FastCpu:
         """Reset the project and let it run."""
         self.stop()
         self.tt.reset_project(True)
-        self.traps = 0; self.latest[0] = 0
+        self.traps = 0; self.unsupported = 0; self.latest[0] = 0; self.stack = []
         a, b, c, d, x, e, f = self.d
         reg = lambda ch: DMA + ch.channel * 0x40
         ctl = lambda ch, **k: ch.pack_ctrl(size=2, chain_to=k.pop("chain", ch).channel, **k)

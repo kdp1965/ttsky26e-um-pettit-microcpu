@@ -34,9 +34,11 @@
  * instruction (below):
  *   E n   IN  p   n = 0..14: the host puts input port p on ui_in[3:0]
  *   E F   LDM     the host puts mem[{R1, R0}] there
- *   9 n   OUT p   n = 4 + p, p = 0..10: the host takes A as output port p
+ *   9 n   OUT p   n = 4 + p, p = 0..9: the host takes A as output port p
+ *   9 E   STN     the host does mem[{R3, R2}] = A
  *   9 F   STM     the host does mem[{R1, R0}] = A
- * So {R1, R0} is a pointer into 256 nibbles of memory kept by the host.
+ * So {R1, R0} is a pointer into 256 nibbles of memory kept by the host, and
+ * {R3, R2} a second one for stores.
  *
  * Z follows the result of every instruction 0..9 except ST, and of IN.  C is
  * the carry out of an addition, the inverse of the borrow of a subtraction
@@ -46,10 +48,17 @@
  * BR, BZ, BNZ and BC go to word n of the 16-word page they are in; a branch
  * to itself is a halt.  JMP is two words: the second is a 12-bit address,
  * which the host presents three bits a clock on ui_in[2:0], bits 2:0 first.
- * Its conditions: n = 0 always, 1 if Z, 2 if not Z, 3 if C, 4 if not C.  The
- * address word is consumed whether or not the jump is taken.
+ * Its conditions: n = 0 always, 1 if Z, 2 if not Z, 3 if C, 4 if not C, and
+ * 5, 6, 7 always too.  The address word is consumed whether or not the jump
+ * is taken.  Those last three are jumps for the host to give a meaning to,
+ * since it is the host that supplies the address:
+ *   F 5   CALL    the host remembers the address after the address word
+ *   F 6   RET     the host gives the address it remembered last
+ *   F 7   JPX     the host gives the address {A, R1, R0}
  *
  * uo_out, for the host (phase 3 is the last clock of an instruction):
+ *   phase 1, clk high   {R3, R2} as they were before this instruction; if it
+ *                       writes one of them, that one's bit 0 is already the new
  *   phase 3, clk high   [4] = C and [5] = Z as they will be after this instruction
  *   phase 3, clk low    [3:0] = PC[11:8] of the next instruction, [7:4] = A as
  *                       it will be after this one
@@ -140,7 +149,8 @@ module tt_um_pettit_microcpu (
   wire is_br  = (op == 4'hA) | (op == 4'hB) | (op == 4'hC) | (op == 4'hD);
   wire is_jmp = (op == 4'hF);
   wire [2:0] sel  = is_jmp ? n[2:0] : {1'b0, ~op[1], op[0]};  // A B C D -> 0 1 2 3
-  wire cond = (sel == 3'd0) | ((sel == 3'd1) & z) | ((sel == 3'd2) & ~z) | ((sel == 3'd3) & c) | ((sel == 3'd4) & ~c);
+  wire cond = (sel == 3'd0) | ((sel == 3'd1) & z) | ((sel == 3'd2) & ~z) | ((sel == 3'd3) & c) | ((sel == 3'd4) & ~c)
+            | (sel[2] & (sel[1] | sel[0]));                    // 5, 6, 7: CALL RET JPX
 
   // The PC, three bits a clock: + 1, or the page branch, or the JMP address
   wire [3:0] inc    = {1'b0, pc[2:0]} + {3'b0, first | kp};
@@ -171,7 +181,9 @@ module tt_um_pettit_microcpu (
   end
 
   wire [7:0] low = last ? {a_next, ins, pc[11]} : pc[7:0];
-  wire [7:0] high = last ? {r1[3:2], z_next, c_next, r0} : {r1, r0};
+  // after the first clock a register is one place round: bit 0 is at the top
+  wire [7:0] high = last ? {r1[3:2], z_next, c_next, r0} :
+                    (ph == 2'd1) ? {r3[2:0], r3[3], r2[2:0], r2[3]} : {r1, r0};
   assign uo_out = clk ? high : low;
 
 endmodule

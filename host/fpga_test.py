@@ -10,8 +10,10 @@ copies host/microcpu_host.py and the test files to the board's flash, then:
 
   - streams random words through the PIO and compares every word's flags, A,
     {R1, R0} and PC with tools/microcpu.py;
-  - runs test/fib.asm and test/mem.asm with the board as the host (its
-    memory, its ports) and compares where they end with the model's host.
+  - runs test/fib.asm, test/mem.asm and test/count.asm with the board as the
+    host (its memory, its ports), with Cpu's compiled loop and then with
+    FastCpu (the PIO and DMA fetching the program; --fhalf, --flate), and
+    compares where they end with the model's host.
 
 The defaults give a 500 kHz project clock.  For a fast one put the PIO on the
 system clock (--freq 0) and read late: on the FPGA breakout (TTDBv3, RP2350B
@@ -51,7 +53,7 @@ def random_stream(words, seed=1):
     return stim, exp
 
 
-def model_run(rom, limit=100000):
+def model_run(rom, limit=10000000):
     m = Model(); h = Host(rom)
     for count in range(1, limit + 1):
         pc, pend = m.pc, m.pend
@@ -80,6 +82,15 @@ for name in %r:
     for i in range(11): cpu.out[i] = 0
     t = time.ticks_ms(); n = cpu.run("/mc_" + name + ".rom"); t = time.ticks_diff(time.ticks_ms(), t)
     print("RESULT run", name, n, cpu.pc, cpu.r, cpu.a, cpu.flags, bytes(cpu.out).hex(), bytes(cpu.mem).hex(), t)
+cpu.close()
+fast = microcpu_host.FastCpu(tt, half=%d, late=%d)
+for name in %r:
+    for i in range(256): fast.mem[i] = 0
+    for i in range(11): fast.out[i] = 0
+    fast.load("/mc_" + name + ".rom")
+    us = fast.run()
+    print("RESULT fast", name, us, fast.pc, fast.r, fast.a, fast.traps, bytes(fast.out).hex(), bytes(fast.mem).hex())
+fast.close()
 '''
 
 
@@ -87,8 +98,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="auto"); ap.add_argument("--words", type=int, default=20000); ap.add_argument("--freq", type=int, default=2000000, help="of the PIO; 0: the RP2's system clock")
     ap.add_argument("--half", type=int, default=2, help="PIO cycles in half a project clock"); ap.add_argument("--late", type=int, default=0, help="read the pins this many PIO cycles after the half-clock")
+    ap.add_argument("--fhalf", type=int, default=6, help="FastCpu: PIO (system clock) cycles in half a project clock"); ap.add_argument("--flate", type=int, default=3)
     a = ap.parse_args()
-    progs = ["fib", "mem"]; d = tempfile.mkdtemp(); mp = ["mpremote", "connect", a.port]
+    progs = ["fib", "mem", "count"]; d = tempfile.mkdtemp(); mp = ["mpremote", "connect", a.port]
     stim, exp = random_stream(a.words)
     files = {"mc_stim.bin": stim, "mc_exp.bin": exp}
     want = {}
@@ -101,7 +113,7 @@ def main():
         open(os.path.join(d, name), "wb").write(data); cmd += ["cp", os.path.join(d, name), ":/" + name, "+"]
     cmd += ["cp", os.path.join(HERE, "microcpu_host.py"), ":/microcpu_host.py"]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-    script = os.path.join(d, "board.py"); open(script, "w").write(BOARD % (a.freq, a.half, a.late, a.half, progs))
+    script = os.path.join(d, "board.py"); open(script, "w").write(BOARD % (a.freq, a.half, a.late, a.half, progs, a.fhalf, a.flate, progs))
     out = subprocess.run(mp + ["run", script], capture_output=True, text=True)
     res = [l.split(None, 2) for l in out.stdout.splitlines() if l.startswith("RESULT")]
     if not res:
@@ -115,13 +127,22 @@ def main():
             n, bad, ms, first = rest.split(None, 3)
             print("random words: %s sent, %s differ from the model, %.1f s (%.0f words/s)" % (n, bad, int(ms) / 1000, int(n) * 1000 / max(int(ms), 1)))
             if int(bad): ok = False; print("  first (word, read, expected, mask):", first)
+        elif kind == "fast":
+            name, us, pc, r, acc, traps, outs, mem = rest.split()
+            count, m, h = want[name]
+            got = (int(pc), int(r), int(acc), outs, mem)
+            exp_ = (m.pc, m.port, m.a, bytes(h.out).hex(), bytes(h.mem).hex())
+            same = got == exp_ and int(us) >= 0; ok &= same
+            rate = "%.0f words/s" % (count * 1e6 / int(us)) if int(us) > 0 else "did not halt"
+            print("PIO + DMA  %s.asm: %d words in %.1f ms (%s), %s traps, halted at %03x, {R1, R0} = %d: %s" % (name, count, int(us) / 1000, rate, traps, int(pc), int(r), "equal to the model" if same else "DIFFERS from the model"))
+            if not same: print("  board", got[:4], "\n  model", exp_[:4])
         else:
             name, n, pc, r, acc, flags, outs, mem, ms = rest.split()
             count, m, h = want[name]
             got = (int(n), int(pc), int(r), int(acc), int(flags), outs, mem)
             exp_ = (count, m.pc, m.port, m.a, (m.z << 1) | m.c, bytes(h.out).hex(), bytes(h.mem).hex())
             same = got == exp_; ok &= same
-            print("%s.asm: %s words in %.2f s, halted at %03x, {R1, R0} = %d, out = %s: %s" % (name, n, int(ms) / 1000, int(pc), int(r), outs, "equal to the model" if same else "DIFFERS from the model"))
+            print("compiled   %s.asm: %s words in %d ms (%.0f words/s), halted at %03x, {R1, R0} = %d: %s" % (name, n, int(ms), int(n) * 1000 / max(int(ms), 1), int(pc), int(r), "equal to the model" if same else "DIFFERS from the model"))
             if not same: print("  board", got[:6], "\\n  model", exp_[:6])
     sys.exit(0 if ok else 1)
 

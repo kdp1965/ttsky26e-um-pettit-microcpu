@@ -1,0 +1,23 @@
+                +----------+        +-----------+        +--------------+                                     
+ ui_in          |          |        |   1-Bit   |        |  A  R0  R1   |                                     
+ ----------*--->|  Decode  +------->|    ALU    +------->|    R2  R3    +----------+                          
+           |    |   {pw}   |        |   C  Z    |        |   rotating   |          |                          
+           |    +----------+        |   {pt}    |        |   {pr}       |          |                          
+           |         ^              +-----------+        +-------+------+          |                          
+           |         |                    ^                      |                 |    +----------+          
+           |    +----+-----+              |                      |                 +--->|          | uo_out   
+           |    |  Phase   |              +----------------------+                      |  Output  +------->  
+           |    |  0 .. 3  |                                                       +--->|  Select  |          
+           |    |   {py}   |                                                       |    |   {pb}   |          
+           |    +----------+        +----------------------------+                 |    +----------+          
+           |                        |         12-Bit PC          |                 |                          
+           +----------------------->|  rotates 3 bits per clock  +-----------------+                          
+              JMP address           |           {pr}             |                                            
+                                    +----------------------------+                                            
+
+{:FILE theme light font-size 12 scale 1.0}
+{:pb blend cC0C0FF cE0E0FF text cBLK line cBLA border cBLK border-width 0}
+{:py blend cE0E090 cFFFFB0 stroke 1 text cBLK line cBLK}
+{:pr blend cFFC0C0 cFFE8E8 stroke 1 text cBLK line cBLK}
+{:pw blend cE8E8E8 cF8F8F8 stroke 1 text cBLK line cBLK}
+{:pt blend cE2C49C cFADCB4 stroke 1 text cBLK}

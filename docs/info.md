@@ -1,5 +1,7 @@
 ## How it works
 
+![](block_diagram.png)
+
 MicroCPU is a bit-serial 4-bit accumulator CPU that fits in a sky130 'micro' tile. A micro
 tile has only a clock, a reset, eight inputs and eight outputs, so the program is kept outside
 the chip: a host (the RP2040 on the demo board) reads the program counter from `uo_out` and

@@ -8,6 +8,12 @@ quarter of a 1x1 tile, with only `clk`, `rst_n`, `ui_in` and `uo_out`). The top 
 
 - [Read the documentation for the project](docs/info.md): the instruction set and the host's side of the bus.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/block_diagram_dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/block_diagram.png">
+  <img alt="Block diagram" src="docs/block_diagram.png" width="640">
+</picture>
+
 ## In short
 
 - A 4-bit accumulator, four 4-bit registers, carry and zero flags, and a 12-bit program
